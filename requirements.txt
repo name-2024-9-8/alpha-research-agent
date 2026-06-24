@@ -1,0 +1,55 @@
+# Alpha Research Agent Platform — Dependencies
+
+# ── Core ───────────────────────────────────────────────────────────
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.0
+pydantic-settings>=2.0
+python-multipart>=0.0.9
+
+# ── Data & Computation ─────────────────────────────────────────────
+polars>=1.0.0
+numpy>=1.26.0
+pandas>=2.2.0
+numba>=0.60.0
+
+# ── Machine Learning ───────────────────────────────────────────────
+xgboost>=2.1.0
+lightgbm>=4.5.0
+scikit-learn>=1.5.0
+torch>=2.4.0
+
+# ── Reinforcement Learning ─────────────────────────────────────────
+stable-baselines3[extra]>=2.3.0
+sb3-contrib>=2.3.0
+
+# ── Vector DB ──────────────────────────────────────────────────────
+faiss-cpu>=1.8.0
+# pymilvus>=2.4.0  # Optional: uncomment if using Milvus
+
+# ── Database ───────────────────────────────────────────────────────
+psycopg2-binary>=2.9.9
+asyncpg>=0.29.0
+sqlalchemy>=2.0.0
+
+# ── Redis ──────────────────────────────────────────────────────────
+redis>=5.0.0
+celery>=5.4.0
+
+# ── Desktop GUI ──────────────────────────────────────────────────────
+customtkinter>=5.2.0
+httpx>=0.27.0
+aiohttp>=3.10.0
+
+# ── Logging ────────────────────────────────────────────────────────
+loguru>=0.7.0
+
+# ── Frontend (optional) ────────────────────────────────────────────
+# React frontend built separately in frontend/
+
+# ── Dev ────────────────────────────────────────────────────────────
+pytest>=8.0
+pytest-asyncio>=0.23.0
+pytest-cov>=5.0
+ruff>=0.6.0
+mypy>=1.10.0
