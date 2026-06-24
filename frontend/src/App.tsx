@@ -1,24 +1,20 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
-  Layout,
-  Menu,
-  ConfigProvider,
-  theme,
-  Button,
-  Space,
-  Badge,
+  Layout, Menu, ConfigProvider, theme, Button, Space, Badge, Typography,
 } from "antd";
 import {
   DashboardOutlined,
   ExperimentOutlined,
   UnorderedListOutlined,
-  FileTextOutlined,
   ClusterOutlined,
   TeamOutlined,
   SearchOutlined,
   CloudServerOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  BranchesOutlined,
+  RobotOutlined,
+  BugOutlined,
 } from "@ant-design/icons";
 import type { MenuProps } from "antd";
 import Dashboard from "./pages/Dashboard";
@@ -40,75 +36,93 @@ type PageKey =
   | "evolution"
   | "portfolio"
   | "knowledge"
-  | "health";
+  | "health"
+  | "pipeline"
+  | "versions"
+  | "doctor";
 
 interface MenuItem {
   key: PageKey;
   icon: React.ReactNode;
   label: string;
+  group?: string;
 }
 
 const menuItems: MenuItem[] = [
-  { key: "dashboard", icon: <DashboardOutlined />, label: "仪表盘" },
-  { key: "generate", icon: <ExperimentOutlined />, label: "Alpha 生成" },
-  { key: "list", icon: <UnorderedListOutlined />, label: "Alpha 列表" },
-  { key: "evolution", icon: <ClusterOutlined />, label: "进化引擎" },
-  { key: "portfolio", icon: <TeamOutlined />, label: "组合优化" },
-  { key: "knowledge", icon: <SearchOutlined />, label: "知识库" },
-  { key: "health", icon: <CloudServerOutlined />, label: "服务状态" },
+  { key: "dashboard", icon: <DashboardOutlined />, label: "仪表盘", group: "概览" },
+  { key: "pipeline", icon: <RobotOutlined />, label: "全链路流水线", group: "研究" },
+  { key: "generate", icon: <ExperimentOutlined />, label: "Alpha 生成", group: "研究" },
+  { key: "doctor", icon: <BugOutlined />, label: "Alpha 医生", group: "研究" },
+  { key: "list", icon: <UnorderedListOutlined />, label: "Alpha 列表", group: "管理" },
+  { key: "evolution", icon: <ClusterOutlined />, label: "进化实验室", group: "管理" },
+  { key: "versions", icon: <BranchesOutlined />, label: "版本控制", group: "管理" },
+  { key: "portfolio", icon: <TeamOutlined />, label: "组合优化", group: "投资" },
+  { key: "knowledge", icon: <SearchOutlined />, label: "知识库", group: "学习" },
+  { key: "health", icon: <CloudServerOutlined />, label: "服务状态", group: "系统" },
 ];
 
 const App: React.FC = () => {
   const [collapsed, setCollapsed] = useState(false);
   const [current, setCurrent] = useState<PageKey>("dashboard");
   const [selectedAlphaId, setSelectedAlphaId] = useState<string | undefined>();
+  const [healthStatus, setHealthStatus] = useState<"ok" | "error" | "checking">("checking");
+
+  useEffect(() => {
+    checkHealth().then(() => setHealthStatus("ok")).catch(() => setHealthStatus("error"));
+  }, []);
 
   const getTitle = (key: PageKey): string => {
     const map: Record<PageKey, string> = {
-      dashboard: "Alpha Research 仪表盘",
-      generate: "Alpha 表达式生成",
+      dashboard: "Alpha Research Factory v2.0",
+      generate: "Alpha 表达式生成器",
       list: "Alpha 列表",
-      detail: selectedAlphaId ? `Alpha 详情 - ${selectedAlphaId}` : "Alpha 详情",
-      evolution: "进化引擎",
-      portfolio: "组合优化",
-      knowledge: "知识库搜索",
-      health: "服务状态检测",
+      detail: selectedAlphaId ? `Alpha 详情 — ${selectedAlphaId}` : "Alpha 详情",
+      evolution: "进化实验室",
+      portfolio: "组合优化器",
+      knowledge: "知识库检索",
+      health: "服务状态",
+      pipeline: "全链路研究流水线",
+      versions: "Alpha 版本控制",
+      doctor: "Alpha 医生",
     };
     return map[key];
   };
 
   const renderPage = (): React.ReactNode => {
     switch (current) {
-      case "dashboard":
-        return <Dashboard />;
-      case "generate":
-        return <AlphaGeneration />;
-      case "list":
-        return <AlphaList onSelectAlpha={(id) => { setSelectedAlphaId(id); setCurrent("detail"); }} />;
-      case "detail":
-        return <AlphaDetail alphaId={selectedAlphaId} onBack={() => setCurrent("list")} />;
-      case "evolution":
-        return <Evolution />;
-      case "portfolio":
-        return <Portfolio />;
-      case "knowledge":
-        return <KnowledgeSearch />;
-      case "health":
-        return <HealthCheck />;
-      default:
-        return <Dashboard />;
+      case "dashboard": return <Dashboard />;
+      case "generate": return <AlphaGeneration />;
+      case "list": return <AlphaList onSelectAlpha={(id) => { setSelectedAlphaId(id); setCurrent("detail"); }} />;
+      case "detail": return <AlphaDetail alphaId={selectedAlphaId} onBack={() => setCurrent("list")} />;
+      case "evolution": return <Evolution />;
+      case "portfolio": return <Portfolio />;
+      case "knowledge": return <KnowledgeSearch />;
+      case "health": return <HealthCheck status={healthStatus} />;
+      case "pipeline": return <PipelinePage />;
+      case "versions": return <VersionsPage />;
+      case "doctor": return <DoctorPage />;
+      default: return <Dashboard />;
     }
   };
+
+  // Group menu items
+  const groups = ["概览", "研究", "管理", "投资", "学习", "系统"];
+  const groupedMenu = groups.map(group => ({
+    label: group,
+    type: "group" as const,
+    children: menuItems.filter(m => m.group === group).map(({ key, icon, label }) => ({ key, icon, label })),
+  }));
 
   return (
     <ConfigProvider
       theme={{
         algorithm: theme.darkAlgorithm,
         token: {
-          colorBgContainer: "#1e293b",
-          colorBgLayout: "#0f172a",
-          colorPrimary: "#3b82f6",
+          colorBgContainer: "#0f172a",
+          colorBgLayout: "#020617",
+          colorPrimary: "#6366f1",
           colorText: "#e2e8f0",
+          colorTextSecondary: "#94a3b8",
         },
       }}
     >
@@ -117,27 +131,21 @@ const App: React.FC = () => {
           collapsible
           collapsed={collapsed}
           onCollapse={(value) => setCollapsed(value)}
-          width={200}
+          width={220}
           style={{
-            background: "#1e293b",
+            background: "#0f172a",
             overflow: "auto",
             height: "100vh",
             position: "fixed",
             left: 0,
             top: 0,
             bottom: 0,
+            borderRight: "1px solid #1e293b",
           }}
         >
-          <div style={{ padding: "20px 16px", textAlign: "center" }}>
-            <span
-              style={{
-                fontSize: collapsed ? 14 : 16,
-                fontWeight: 700,
-                color: "#3b82f6",
-                whiteSpace: "nowrap",
-              }}
-            >
-              Alpha Agent
+          <div style={{ padding: "20px 16px", textAlign: "center", borderBottom: "1px solid #1e293b" }}>
+            <span style={{ fontSize: 16, fontWeight: 700, color: "#6366f1", whiteSpace: "nowrap" }}>
+              Alpha Factory
             </span>
           </div>
           <Menu
@@ -146,19 +154,20 @@ const App: React.FC = () => {
             selectedKeys={[current]}
             items={menuItems.map(({ key, icon, label }) => ({ key, icon, label }))}
             onClick={({ key }) => setCurrent(key as PageKey)}
+            style={{ background: "transparent", border: "none" }}
           />
         </Sider>
         <Layout
-          style={{ marginLeft: collapsed ? 80 : 200, transition: "margin-left 0.2s" }}
+          style={{ marginLeft: collapsed ? 80 : 220, transition: "margin-left 0.2s" }}
         >
           <Header
             style={{
-              background: "#1e293b",
+              background: "#0f172a",
               padding: "0 24px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
-              borderBottom: "1px solid #334155",
+              borderBottom: "1px solid #1e293b",
               position: "sticky",
               top: 0,
               zIndex: 10,
@@ -166,45 +175,28 @@ const App: React.FC = () => {
           >
             <Space>
               {collapsed ? (
-                <MenuUnfoldOutlined
-                  onClick={() => setCollapsed(false)}
-                  style={{ fontSize: 18, cursor: "pointer", color: "#94a3b8" }}
-                />
+                <MenuUnfoldOutlined onClick={() => setCollapsed(false)} style={{ fontSize: 18, cursor: "pointer", color: "#94a3b8" }} />
               ) : (
-                <MenuFoldOutlined
-                  onClick={() => setCollapsed(true)}
-                  style={{ fontSize: 18, cursor: "pointer", color: "#94a3b8" }}
-                />
+                <MenuFoldOutlined onClick={() => setCollapsed(true)} style={{ fontSize: 18, cursor: "pointer", color: "#94a3b8" }} />
               )}
-              <Badge count={current === "list" ? "New" : 0}>
-                <h1
-                  style={{
-                    margin: 0,
-                    fontSize: 18,
-                    fontWeight: 600,
-                    color: "#f1f5f9",
-                  }}
-                >
-                  {getTitle(current)}
-                </h1>
-              </Badge>
+              <Typography.Title level={4} style={{ margin: 0, color: "#f1f5f9", fontSize: 16 }}>
+                {getTitle(current)}
+              </Typography.Title>
             </Space>
             <Space>
-              <Button
-                type="text"
-                icon={<Badge dot color="#22c55e" />}
-                style={{ color: "#22c55e" }}
-                onClick={() => setCurrent("health")}
-              />
+              <Badge dot color={healthStatus === "ok" ? "#22c55e" : healthStatus === "error" ? "#ef4444" : "#eab308"}>
+                <Button type="text" icon={<CloudServerOutlined />} onClick={() => setCurrent("health")} />
+              </Badge>
             </Space>
           </Header>
           <Content
             style={{
               margin: 24,
               padding: 24,
-              background: "#1e293b",
+              background: "#0f172a",
               borderRadius: 8,
-              minHeight: "calc(100vh - 100px)",
+              minHeight: "calc(100vh - 64px)",
+              border: "1px solid #1e293b",
             }}
           >
             {renderPage()}
@@ -215,36 +207,62 @@ const App: React.FC = () => {
   );
 };
 
-// ── Health Check Page (inline) ─────────────────────────────────────
+// ── Inline Pages ──────────────────────────────────────────────────
 
-const HealthCheck: React.FC = () => {
-  const [status, setStatus] = useState<string>("checking");
-  const [data, setData] = useState<Record<string, any>>({});
-
-  React.useEffect(() => {
-    checkHealth()
-      .then((res) => {
-        setData(res);
-        setStatus("ok");
-      })
-      .catch(() => setStatus("error"));
+const HealthCheck: React.FC<{ status: string }> = ({ status }) => {
+  const [data, setData] = useState<any>(null);
+  useEffect(() => {
+    checkHealth().then(setData).catch(() => {});
   }, []);
-
   return (
     <div style={{ textAlign: "center", padding: "40px 0" }}>
       <h2>后端服务状态</h2>
-      {status === "checking" && <p>检测中...</p>}
-      {status === "ok" && (
-        <div>
-          <p style={{ color: "#22c55e", fontSize: 24 }}>OK</p>
-          <pre style={{ background: "#0f172a", padding: 16, borderRadius: 4, textAlign: "left" }}>
-            {JSON.stringify(data, null, 2)}
-          </pre>
-        </div>
-      )}
-      {status === "error" && <p style={{ color: "#ef4444" }}>后端服务不可达，请确认 http://localhost:8000 正在运行</p>}
+      {status === "ok" && data && <pre style={{ background: "#020617", padding: 16, borderRadius: 4, textAlign: "left", color: "#22c55e" }}>{JSON.stringify(data, null, 2)}</pre>}
+      {status === "error" && <p style={{ color: "#ef4444" }}>后端服务不可达</p>}
     </div>
   );
 };
+
+const PipelinePage: React.FC = () => {
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState<any>(null);
+  const handleRun = async () => {
+    setRunning(true);
+    try {
+      const res = await fetch("http://localhost:8888/api/pipeline/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hypothesis: "Volume anomaly predicts short-term reversal", max_count: 10, do_critic: true, do_evolve: false }),
+      });
+      const data = await res.json();
+      setResult(data);
+    } catch (e) {
+      console.error(e);
+    }
+    setRunning(false);
+  };
+  return (
+    <Space direction="vertical" style={{ width: "100%" }}>
+      <Button type="primary" size="large" loading={running} onClick={handleRun}>
+        Run Full Research Pipeline
+      </Button>
+      {result && <pre style={{ background: "#020617", padding: 16, borderRadius: 4, textAlign: "left", maxWidth: "100%", overflow: "auto" }}>{JSON.stringify(result, null, 2)}</pre>}
+    </Space>
+  );
+};
+
+const VersionsPage: React.FC = () => (
+  <div style={{ textAlign: "center", padding: 40, color: "#94a3b8" }}>
+    <BranchesOutlined style={{ fontSize: 48, marginBottom: 16 }} />
+    <p>Alpha Version Control — Track and manage alpha expression history</p>
+  </div>
+);
+
+const DoctorPage: React.FC = () => (
+  <div style={{ textAlign: "center", padding: 40, color: "#94a3b8" }}>
+    <BugOutlined style={{ fontSize: 48, marginBottom: 16 }} />
+    <p>Alpha Doctor — Deep diagnosis and prescription for underperforming alphas</p>
+  </div>
+);
 
 export default App;

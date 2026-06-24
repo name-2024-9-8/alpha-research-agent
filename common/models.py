@@ -1,12 +1,13 @@
 """
-Core domain models for the Alpha Research Agent Platform.
-Defines all domain types: AlphaExpression, BacktestResult, Scoring, MarketState,
-Evolution, Portfolio, API request/response schemas, and pipeline orchestration.
+Core domain models for the Alpha Research Agent Platform v2.0.
+Defines all domain types: AlphaDNA, AgentMessages, EvolutionTree, DataLeakage,
+AlphaVersion, ML prediction scores, RL state/action, portfolio constraints, critic review.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import datetime, timezone
 from enum import Enum
@@ -56,6 +57,7 @@ class AlphaStage(str, Enum):
     SUBMITTED = "submitted"
     APPROVED = "approved"
     ARCHIVED = "archived"
+    CRITIQUE_REJECTED = "critique_rejected"
 
 
 class SubmissionStatus(str, Enum):
@@ -84,6 +86,50 @@ class OperatorCategory(str, Enum):
     COMBINING = "combining"
 
 
+class AgentRole(str, Enum):
+    MARKET_ANALYST = "market_analyst"
+    RESEARCH_SCIENTIST = "research_scientist"
+    ALPHA_GENERATOR = "alpha_generator"
+    BACKTEST_AGENT = "backtest_agent"
+    CRITIC = "critic"
+    ALPHA_DOCTOR = "alpha_doctor"
+    EVOLUTION = "evolution"
+    PORTFOLIO = "portfolio"
+    ORCHESTRATOR = "orchestrator"
+
+
+class CritiqueVerdict(str, Enum):
+    APPROVE = "approve"
+    CONDITIONAL_APPROVE = "conditional_approve"
+    REJECT = "reject"
+    REVISE = "revise"
+
+
+class DataLeakageType(str, Enum):
+    LOOK_AHEAD = "look_ahead"
+    SURVIVORSHIP_BIAS = "survivorship_bias"
+    MISaligned_TIMING = "misaligned_timing"
+    SAMPLE_LEAKAGE = "sample_leakage"
+    ADVERSARIAL = "adversarial"
+    NONE = "none"
+
+
+class VersionAction(str, Enum):
+    CREATE = "create"
+    MUTATE = "mutate"
+    CROSSOVER = "crossover"
+    ROLLBACK = "rollback"
+    ARCHIVE = "archive"
+
+
+class PortfolioMethod(str, Enum):
+    MARKOWITZ = "markowitz"
+    RISK_PARITY = "risk_parity"
+    BLACK_LITTERMAN = "black_litterman"
+    IC_WEIGHTED = "ic_weighted"
+    EQUAL_RISK = "equal_risk"
+
+
 # ── Operator Definition ────────────────────────────────────────────
 
 class OperatorDef(BaseModel):
@@ -92,6 +138,24 @@ class OperatorDef(BaseModel):
     description: str
     category: OperatorCategory
     examples: list[str] = []
+
+
+# ── AlphaDNA ───────────────────────────────────────────────────────
+
+class AlphaDNA(BaseModel):
+    """Alpha DNA — the genetic blueprint of an alpha expression."""
+    factor_type: str = ""                    # momentum / reversal / volatility / volume / combo
+    data_source: str = ""                    # price / volume / fundamental / alternative
+    logic: str = ""                          # financial rationale in natural language
+    time_window: int = 20                    # primary lookback window
+    risk_exposure: dict[str, float] = Field(default_factory=dict)  # beta/industry/marketcap exposure
+    generation_method: str = "agent"         # agent / evolution / manual / rl / crossover
+    operator_chain: list[str] = []           # ordered list of operators used
+    complexity_score: float = 0.0            # nesting + operator count
+    feature_set: list[str] = []              # features referenced (close, volume, etc.)
+    regime_suitability: list[str] = []       # which market regimes this alpha works in
+    lifecycle_stage: str = "new"             # new / testing / mature / declining / dead
+    embed_vector: Optional[list[float]] = None  # ML embedding for clustering
 
 
 # ── Alpha Expression ───────────────────────────────────────────────
@@ -119,9 +183,18 @@ class AlphaExpression(BaseModel):
     os_metric: Optional[str] = None
     train_metric: Optional[str] = None
     test_metric: Optional[str] = None
+
     # Extended metadata
     source: str = "agent"  # "agent" | "evolution" | "manual" | "rl"
     generation_trace: list[dict] = []  # trace of evolution steps
+
+    # New v2.0 fields
+    dna: Optional[AlphaDNA] = None
+    version: int = 1
+    parent_id: Optional[str] = None  # lineage tracking
+    critique: Optional[CritiqueResult] = None
+    ml_prediction: Optional[MLPrediction] = None
+    rl_state: Optional[dict] = None
 
     @field_validator("expression")
     @classmethod
@@ -141,6 +214,46 @@ class AlphaExpression(BaseModel):
     def set_modified(self) -> "AlphaExpression":
         self.date_modified = datetime.now(timezone.utc)
         return self
+
+    def to_dna(self) -> AlphaDNA:
+        """Derive AlphaDNA from expression metadata."""
+        from common.utils import estimate_complexity, classify_alpha_category
+        cx = estimate_complexity(self.expression)
+        return AlphaDNA(
+            factor_type=classify_alpha_category(self.expression),
+            data_source=self._infer_data_source(),
+            logic=self.logic_explanation or self.hypothesis,
+            time_window=self._extract_window(),
+            generation_method=self.source,
+            operator_chain=cx.get("operators", []),
+            complexity_score=cx.get("total_complexity", 0),
+            feature_set=cx.get("features_used", []),
+            regime_suitability=self._infer_regimes(),
+        )
+
+    def _infer_data_source(self) -> str:
+        expr = self.expression.lower()
+        if "volume" in expr or "turnover" in expr:
+            return "volume"
+        if "fundamental" in expr or "eps" in expr or "revenue" in expr:
+            return "fundamental"
+        return "price"
+
+    def _extract_window(self) -> int:
+        matches = re.findall(r'\b(\d{1,3})\b', self.expression)
+        windows = [int(m) for m in matches if int(m) >= 3 and int(m) <= 252]
+        return max(windows) if windows else 20
+
+    def _infer_regimes(self) -> list[str]:
+        cats = self.dna.factor_type if self.dna else ""
+        regime_map = {
+            "momentum": ["bull", "transition"],
+            "reversal": ["bear", "sideways", "high_vol"],
+            "volatility": ["high_vol", "bear"],
+            "volume": ["bull", "bear", "sideways"],
+            "combo": ["bull", "bear", "sideways", "high_vol", "transition"],
+        }
+        return regime_map.get(cats, ["bull", "bear", "sideways"])
 
 
 # ── Backtest Models ────────────────────────────────────────────────
@@ -168,11 +281,19 @@ class BacktestMetrics(BaseModel):
     train_ic_ir: Optional[float] = None
     test_ic_ir: Optional[float] = None
     walk_forward_scores: Optional[list[float]] = None
+
     # Additional diagnostics
     annualized_return: float = 0.0
     calmar_ratio: float = 0.0
     sortino_ratio: float = 0.0
     max_drawdown_duration: int = 0  # days
+
+    # Monte Carlo
+    mc_p_value: Optional[float] = None
+    mc_confidence: Optional[float] = None
+
+    # Regime-aware
+    regime_ic: dict[str, float] = Field(default_factory=dict)
 
     @property
     def is_high_turnover(self) -> bool:
@@ -203,6 +324,16 @@ class BacktestResult(BaseModel):
     notes: str = ""
     commission: float = 0.001
     slippage: float = 0.001
+    leakage_detected: Optional[DataLeakageReport] = None
+    monte_carlo_results: Optional[dict] = None
+
+
+class DataLeakageReport(BaseModel):
+    type: DataLeakageType = DataLeakageType.NONE
+    severity: str = "none"  # none / low / medium / high / critical
+    description: str = ""
+    affected_dates: list[str] = []
+    recommendation: str = ""
 
 
 # ── Scoring Models ─────────────────────────────────────────────────
@@ -241,6 +372,34 @@ class AlphaQualityScore(BaseModel):
         return self
 
 
+# ── Critique System ────────────────────────────────────────────────
+
+class CritiqueDimension(BaseModel):
+    dimension: str           # overfitting / beta_exposure / industry_bias / data_leakage / turnover_risk
+    score: float             # 0-100
+    verdict: str             # pass / warning / fail
+    detail: str = ""
+
+
+class CritiqueResult(BaseModel):
+    verdict: CritiqueVerdict = CritiqueVerdict.REVIEW
+    overall_score: float = 0.0
+    dimensions: list[CritiqueDimension] = []
+    summary: str = ""
+    critique_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+# ── ML Prediction ──────────────────────────────────────────────────
+
+class MLPrediction(BaseModel):
+    predicted_ic_ir: float = 0.0
+    predicted_sharpe: float = 0.0
+    predicted_lifespan_days: int = 0
+    success_probability: float = 0.0
+    model_version: str = "v1"
+    predicted_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 # ── Market State ───────────────────────────────────────────────────
 
 class MarketState(BaseModel):
@@ -252,6 +411,11 @@ class MarketState(BaseModel):
     trend_strength: Optional[float] = None
     detected_anomalies: list[str] = []
     computed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # New v2.0 fields
+    vol_history_20d: Optional[float] = None
+    market_breadth: Optional[float] = None       # % of stocks above MA20
+    advance_decline_ratio: Optional[float] = None
+    sector_rotation_signal: Optional[float] = None  # -1 to 1
 
 
 # ── Knowledge Retrieval ────────────────────────────────────────────
@@ -272,14 +436,32 @@ class RAGContext(BaseModel):
     prompt_hint: str = ""
 
 
+# ── Alpha Memory (Learning from past) ──────────────────────────────
+
+class AlphaMemoryEntry(BaseModel):
+    """Records what alphas worked, failed, and why — for continual learning."""
+    memory_id: str
+    alpha_expression: str
+    outcome: str  # success / failure / mixed / unknown
+    ic_ir_peak: float = 0.0
+    ic_ir_current: float = 0.0
+    lifespan_days: int = 0
+    failure_reasons: list[str] = []
+    success_factors: list[str] = []
+    applicable_regimes: list[str] = []
+    learned_patterns: list[str] = []
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 # ── Agent Communication ────────────────────────────────────────────
 
 class AgentMessage(BaseModel):
-    sender: str
-    receiver: str
+    sender: AgentRole
+    receiver: AgentRole
     msg_type: str
     payload: dict[str, Any]
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    reply_to: Optional[str] = None
 
 
 # ── Evolution Models ───────────────────────────────────────────────
@@ -306,6 +488,88 @@ class GenerationRecord(BaseModel):
     diversity: float  # unique expressions / pop_size
 
 
+class EvolutionTreeNode(BaseModel):
+    """Node in the Alpha Evolution Tree."""
+    node_id: str
+    expression: str
+    fitness: float
+    generation: int
+    parents: list[str] = []
+    children: list[str] = []
+    mutation_history: list[dict] = []
+    is_best: bool = False
+    is_alive: bool = True
+
+
+class EvolutionTree(BaseModel):
+    root_nodes: list[str] = []
+    nodes: dict[str, EvolutionTreeNode] = Field(default_factory=dict)
+    best_lineage: list[str] = []
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+# ── Alpha Version Control ──────────────────────────────────────────
+
+class AlphaVersion(BaseModel):
+    """Git-like version for an alpha."""
+    version: int
+    alpha_id: str
+    expression: str
+    action: VersionAction
+    parent_version: Optional[int] = None
+    reason: str = ""
+    performance_delta: dict[str, float] = Field(default_factory=dict)  # ic_ir_change, sharpe_change
+    market_regime_at_creation: str = ""
+    committed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    committed_by: str = "agent"
+
+
+class AlphaVersionLog(BaseModel):
+    alpha_id: str
+    versions: list[AlphaVersion] = []
+
+    def get_branch(self, root_version: int = 1) -> list[AlphaVersion]:
+        """Get the version chain starting from a root."""
+        chain = [v for v in self.versions if v.version == root_version]
+        current = chain[0] if chain else None
+        result = [current] if current else []
+        while current:
+            children = [v for v in self.versions if v.parent_version == current.version]
+            current = children[0] if children else None
+            if current:
+                result.append(current)
+        return result
+
+
+# ── RL Models ──────────────────────────────────────────────────────
+
+class RLState(BaseModel):
+    """State space for the RL agent."""
+    market_regime: str = "sideways"
+    portfolio_sharpe: float = 0.0
+    portfolio_ic_ir: float = 0.0
+    portfolio_drawdown: float = 0.0
+    alpha_sharpes: list[float] = []
+    alpha_ic_irs: list[float] = []
+    alpha_turnovers: list[float] = []
+    vol_regime: float = 1.0  # realized vol / historical vol
+    trend_signal: float = 0.0
+
+
+class RLAction(BaseModel):
+    """Action space: weight adjustments for each alpha."""
+    weight_changes: list[float] = []  # delta weights per alpha
+    rebalance: bool = False
+
+
+class RLReward(BaseModel):
+    incremental_sharpe: float = 0.0
+    incremental_ic_ir: float = 0.0
+    penalty: float = 0.0
+    total_reward: float = 0.0
+    step: int = 0
+
+
 # ── Portfolio Models ───────────────────────────────────────────────
 
 class AlphaWeight(BaseModel):
@@ -323,6 +587,13 @@ class PortfolioConfig(BaseModel):
     target_sharpe: Optional[float] = None
     min_ic_ir: float = 0.03
     max_correlation: float = 0.5
+    # Risk constraints
+    beta_neutral: bool = True
+    industry_neutral: bool = False
+    market_cap_neutral: bool = False
+    max_sector_exposure: float = 0.30
+
+    method: PortfolioMethod = PortfolioMethod.MARKOWITZ
 
 
 class PortfolioResponse(BaseModel):
@@ -333,19 +604,34 @@ class PortfolioResponse(BaseModel):
     method: str
     diversification_ratio: float = 0.0
     risk_contributions: dict[str, float] = {}
+    risk_budget: dict[str, float] = {}
+    sector_exposure: dict[str, float] = Field(default_factory=dict)
+    beta_exposure: float = 0.0
 
 
 # ── Pipeline Orchestration ─────────────────────────────────────────
 
 class PipelineStatus(str, Enum):
     PENDING = "pending"
+    ANALYZING = "analyzing"
     GENERATING = "generating"
     BACKTESTING = "backtesting"
+    CRITIQUING = "critiquing"
     SCORING = "scoring"
     EVOLVING = "evolving"
+    PREDICTING = "predicting"
     OPTIMIZING = "optimizing"
     COMPLETE = "complete"
     FAILED = "failed"
+
+
+class PipelineStage(BaseModel):
+    name: str
+    status: str = "pending"
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    duration_seconds: Optional[float] = None
+    details: dict[str, Any] = Field(default_factory=dict)
 
 
 class PipelineRun(BaseModel):
@@ -356,8 +642,11 @@ class PipelineRun(BaseModel):
     alphas_generated: int = 0
     alphas_backtested: int = 0
     alphas_scored: int = 0
+    alphas_approved: int = 0
     best_alpha_id: Optional[str] = None
     notes: str = ""
+    stages: list[PipelineStage] = []
+    agent_messages: list[dict] = []
 
 
 # ── API Request/Response Schemas ───────────────────────────────────
@@ -388,6 +677,8 @@ class BacktestRequest(BaseModel):
     slippage: float = 0.001
     do_walk_forward: bool = True
     do_oos_test: bool = True
+    do_monte_carlo: bool = False
+    monte_carlo_simulations: int = 1000
 
 
 class BacktestResponse(BaseModel):
@@ -406,33 +697,15 @@ class ScoreResponse(BaseModel):
     score: AlphaQualityScore
 
 
-class SubmitRequest(BaseModel):
+class CritiqueRequest(BaseModel):
     alpha_id: str
-    region: Region
-    universe: Universe
-    delay: Delay = Delay.D0
-    neutralization: Neutralization = Neutralization.GLOBAL
+    expression: str
+    backtest_metrics: dict[str, float]
+    correlations: dict[str, float] = {}
 
 
-class SubmitResponse(BaseModel):
-    success: bool
-    message: str
-    submission_id: Optional[str] = None
-
-
-class EvolutionRequest(BaseModel):
-    population: list[str]
-    generations: int = 20
-    pop_size: int = 50
-    mutation_rate: float = 0.3
-    crossover_rate: float = 0.4
-
-
-class EvolutionResponse(BaseModel):
-    best_alpha: AlphaExpression
-    generation_history: list[dict[str, Any]]
-    mutations_applied: int
-    crossovers_applied: int
+class CritiqueResponse(BaseModel):
+    result: CritiqueResult
 
 
 class DiagnoseRequest(BaseModel):
@@ -449,15 +722,80 @@ class DiagnoseResponse(BaseModel):
 
 
 class PipelineRequest(BaseModel):
-    """Trigger a full pipeline: generate -> backtest -> score -> rank."""
+    """Trigger a full pipeline: analyze -> generate -> backtest -> critique -> score -> rank."""
     region: Region = Region.USA
     universe: Universe = Universe.USA_3000
     hypothesis: str = ""
     max_count: int = 20
     min_ic_ir_threshold: float = 0.03
+    do_critic: bool = True
+    do_evolve: bool = False
+    do_predict: bool = True
 
 
 class PipelineResponse(BaseModel):
     run: PipelineRun
     top_alphas: list[AlphaExpression]
     top_scores: list[AlphaQualityScore]
+    pipeline_stages: list[dict]
+
+
+class EvolutionRequest(BaseModel):
+    population: list[str]
+    generations: int = 20
+    pop_size: int = 50
+    mutation_rate: float = 0.3
+    crossover_rate: float = 0.4
+
+
+class EvolutionResponse(BaseModel):
+    best_alpha: AlphaExpression
+    generation_history: list[dict[str, Any]]
+    mutations_applied: int
+    crossovers_applied: int
+    tree: Optional[EvolutionTree] = None
+
+
+class PortfolioOptimizeRequest(BaseModel):
+    alphas: list[str]
+    max_weight: float = 0.25
+    long_short: bool = True
+    beta_neutral: bool = True
+    industry_neutral: bool = False
+    method: str = "markowitz"
+
+
+class RLTrainRequest(BaseModel):
+    alpha_ids: list[str]
+    episodes: int = 100
+    algo: str = "PPO"
+
+
+class RLTrainResponse(BaseModel):
+    final_sharpe: float
+    final_ic_ir: float
+    training_log: list[dict]
+    best_weights: dict[str, float]
+
+
+class VersionCommitRequest(BaseModel):
+    alpha_id: str
+    new_expression: str
+    reason: str
+    market_regime: str = "sideways"
+
+
+class VersionLogResponse(BaseModel):
+    log: AlphaVersionLog
+
+
+class VersionRollbackRequest(BaseModel):
+    alpha_id: str
+    target_version: int
+
+
+class VersionRollbackResponse(BaseModel):
+    success: bool
+    rolled_back_to: int
+    new_expression: str
+    new_version: int

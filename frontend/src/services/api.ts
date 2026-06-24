@@ -1,8 +1,8 @@
 import axios from "axios";
 
 const api = axios.create({
-  baseURL: process.env.REACT_APP_API_URL || "http://localhost:8000",
-  timeout: 120000,
+  baseURL: process.env.REACT_APP_API_URL || "http://localhost:8888",
+  timeout: 300000,
 });
 
 // ── Types ──────────────────────────────────────────────────────────
@@ -32,6 +32,11 @@ export interface AlphaExpression {
   test_metric?: string;
   source?: string;
   generation_trace?: any[];
+  dna?: any;
+  version?: number;
+  parent_id?: string;
+  critique?: any;
+  ml_prediction?: any;
 }
 
 export interface BacktestMetrics {
@@ -56,6 +61,9 @@ export interface BacktestMetrics {
   calmar_ratio: number;
   sortino_ratio: number;
   max_drawdown_duration: number;
+  mc_p_value?: number;
+  mc_confidence?: number;
+  regime_ic?: Record<string, number>;
 }
 
 export interface DailySeries {
@@ -77,6 +85,8 @@ export interface BacktestResult {
   notes: string;
   commission: number;
   slippage: number;
+  leakage_detected?: any;
+  monte_carlo_results?: any;
 }
 
 export interface AlphaQualityScore {
@@ -92,6 +102,26 @@ export interface AlphaQualityScore {
   feedback: string[];
 }
 
+export interface CritiqueResult {
+  verdict: string;
+  overall_score: number;
+  dimensions: Array<{
+    dimension: string;
+    score: number;
+    verdict: string;
+    detail: string;
+  }>;
+  summary: string;
+}
+
+export interface MLPrediction {
+  predicted_ic_ir: number;
+  predicted_sharpe: number;
+  predicted_lifespan_days: number;
+  success_probability: number;
+  model_version: string;
+}
+
 export interface KnowledgeDoc {
   doc_id: string;
   title: string;
@@ -99,6 +129,31 @@ export interface KnowledgeDoc {
   similarity: number;
   category: string;
   metadata: Record<string, any>;
+}
+
+export interface AlphaVersion {
+  version: number;
+  alpha_id: string;
+  expression: string;
+  action: string;
+  parent_version?: number;
+  reason: string;
+  performance_delta: Record<string, number>;
+  market_regime_at_creation: string;
+  committed_at: string;
+  committed_by: string;
+}
+
+export interface ResearchDirection {
+  hypothesis: string;
+  logic: string;
+  category: string;
+  regimes: string[];
+  features: string[];
+  operators: string[];
+  windows: number[];
+  confidence: number;
+  research_id: string;
 }
 
 // ── Dashboard / Stats ──────────────────────────────────────────────
@@ -109,15 +164,33 @@ export const fetchDashboardStats = () =>
 export const fetchAlphas = (params?: {
   region?: string;
   stage?: string;
+  source?: string;
   limit?: number;
   offset?: number;
 }) =>
-  api
-    .get("/api/alphas", { params })
-    .then((r) => ({
-      total: r.data.total,
-      alphas: r.data.alphas as AlphaExpression[],
-    }));
+  api.get("/api/alphas", { params }).then((r) => ({
+    total: r.data.total,
+    alphas: r.data.alphas as AlphaExpression[],
+  }));
+
+export const fetchAlphaDetail = (alphaId: string) =>
+  api.get(`/api/alphas/${alphaId}`).then((r) => r.data);
+
+// ── Full Pipeline ──────────────────────────────────────────────────
+
+export interface PipelineRequest {
+  hypothesis: string;
+  region: string;
+  universe: string;
+  max_count: number;
+  min_ic_ir_threshold: number;
+  do_critic: boolean;
+  do_evolve: boolean;
+  do_predict: boolean;
+}
+
+export const runPipeline = (params: PipelineRequest) =>
+  api.post("/api/pipeline/run", params).then((r) => r.data);
 
 // ── Alpha Generation ───────────────────────────────────────────────
 
@@ -132,12 +205,16 @@ export interface GenerateAlphaParams {
 }
 
 export const generateAlpha = (params: GenerateAlphaParams) =>
-  api
-    .post("/api/alpha/generate", params)
-    .then((r) => ({
-      alphas: r.data.alphas as AlphaExpression[],
-      notes: r.data.generation_notes,
-    }));
+  api.post("/api/alpha/generate", params).then((r) => ({
+    alphas: r.data.alphas as AlphaExpression[],
+    notes: r.data.generation_notes,
+  }));
+
+// ── Research Directions ────────────────────────────────────────────
+
+export const fetchResearchDirections = (hypothesis: string, regime: string) =>
+  api.post("/api/research/directions", { hypothesis, market_regime: regime })
+    .then((r) => r.data as { directions: ResearchDirection[]; market_regime: string });
 
 // ── Backtesting ────────────────────────────────────────────────────
 
@@ -151,22 +228,26 @@ export interface BacktestParams {
   slippage?: number;
   do_walk_forward?: boolean;
   do_oos_test?: boolean;
+  do_monte_carlo?: boolean;
+  monte_carlo_simulations?: number;
 }
 
-export const runBacktest = (params: BacktestParams) =>
-  api.post(`/api/alpha/${params.alpha_id}/backtest`, params).then((r) => r.data.result as BacktestResult);
+export const runBacktest = (alphaId: string, params: Omit<BacktestParams, "alpha_id">) =>
+  api.post(`/api/alpha/${alphaId}/backtest`, { ...params, alpha_id: alphaId })
+    .then((r) => r.data as { result: BacktestResult; warnings: string[] });
 
-// ── Scoring ────────────────────────────────────────────────────────
+// ── Critique ───────────────────────────────────────────────────────
 
-export interface ScoreParams {
+export interface CritiqueParams {
   alpha_id: string;
   expression: string;
   backtest_metrics: Record<string, number>;
   correlations?: Record<string, number>;
 }
 
-export const scoreAlpha = (params: ScoreParams) =>
-  api.post(`/api/alpha/${params.alpha_id}/score`, params).then((r) => r.data.score as AlphaQualityScore);
+export const critiqueAlpha = (alphaId: string, params: CritiqueParams) =>
+  api.post(`/api/alpha/${alphaId}/critique`, params)
+    .then((r) => r.data as { result: CritiqueResult });
 
 // ── Diagnosis ──────────────────────────────────────────────────────
 
@@ -184,7 +265,26 @@ export interface DiagnoseResult {
 }
 
 export const diagnoseAlpha = (params: DiagnoseParams) =>
-  api.post(`/api/alpha/${params.alpha_id}/diagnose`, params).then((r) => r.data as DiagnoseResult);
+  api.post(`/api/alpha/${params.alpha_id}/diagnose`, params)
+    .then((r) => r.data as DiagnoseResult);
+
+// ── ML Prediction ──────────────────────────────────────────────────
+
+export const predictAlphaQuality = (alphaId: string, expression: string, metrics: Record<string, number>) =>
+  api.post(`/api/alpha/${alphaId}/predict`, { backtest_metrics: metrics, expression })
+    .then((r) => r.data as MLPrediction);
+
+// ── Embedding ──────────────────────────────────────────────────────
+
+export interface EmbeddingResult {
+  alpha_id: string;
+  embedding: number[];
+  dimension: number;
+}
+
+export const embedAlpha = (alphaId: string, expression: string) =>
+  api.post(`/api/alpha/${alphaId}/embed`, { expression })
+    .then((r) => r.data as EmbeddingResult);
 
 // ── Evolution ──────────────────────────────────────────────────────
 
@@ -198,20 +298,16 @@ export interface EvolveResult {
   generation_history: any[];
   mutations_applied: number;
   crossovers_applied: number;
+  tree?: any;
 }
 
 export const evolveAlphas = (params: EvolveParams) =>
-  api
-    .post("/api/alpha/evolve", {
-      population: params.population.map((a) => ({
-        id: a.id,
-        expression: a.expression,
-        region: a.region,
-        universe: a.universe,
-      })),
-      generations: params.generations,
-    })
-    .then((r) => r.data as EvolveResult);
+  api.post("/api/alpha/evolve", {
+    population: params.population.map((a) => ({
+      id: a.id, expression: a.expression, region: a.region, universe: a.universe,
+    })),
+    generations: params.generations,
+  }).then((r) => r.data as EvolveResult);
 
 // ── Portfolio ──────────────────────────────────────────────────────
 
@@ -219,6 +315,9 @@ export interface PortfolioParams {
   alphas: string[];
   max_weight?: number;
   long_short?: boolean;
+  beta_neutral?: boolean;
+  industry_neutral?: boolean;
+  method?: string;
 }
 
 export interface PortfolioResult {
@@ -234,15 +333,55 @@ export interface PortfolioResult {
 export const optimizePortfolio = (params: PortfolioParams) =>
   api.post("/api/portfolio/optimize", params).then((r) => r.data as PortfolioResult);
 
+// ── RL Training ────────────────────────────────────────────────────
+
+export interface RLTrainParams {
+  alpha_ids: string[];
+  episodes: number;
+  algo?: string;
+}
+
+export interface RLTrainResult {
+  final_sharpe: number;
+  final_ic_ir: number;
+  training_log: any[];
+  best_weights: Record<string, number>;
+}
+
+export const trainRLAgent = (params: RLTrainParams) =>
+  api.post("/api/rl/train", params).then((r) => r.data as RLTrainResult);
+
+// ── Version Control ────────────────────────────────────────────────
+
+export interface VersionCommitParams {
+  new_expression: string;
+  reason: string;
+  market_regime: string;
+}
+
+export const commitAlphaVersion = (alphaId: string, params: VersionCommitParams) =>
+  api.post(`/api/alpha/${alphaId}/version/commit`, params)
+    .then((r) => r.data as { log: AlphaVersion[] });
+
+export const fetchAlphaVersions = (alphaId: string) =>
+  api.get(`/api/alpha/${alphaId}/versions`).then((r) => r.data as { alpha_id: string; versions: AlphaVersion[] });
+
+export const rollbackAlphaVersion = (alphaId: string, targetVersion: number) =>
+  api.post(`/api/alpha/${alphaId}/version/rollback`, { target_version: targetVersion })
+    .then((r) => r.data as { success: boolean; rolled_back_to: number; new_expression: string; new_version: number });
+
+export const listAllVersions = () =>
+  api.get("/api/versions/list").then((r) => r.data as { versions: any[] });
+
 // ── Knowledge Search ───────────────────────────────────────────────
 
 export const searchKnowledge = (query: string, limit = 10) =>
-  api
-    .get("/api/knowledge/search", { params: { query, limit } })
-    .then((r) => ({
-      query: r.data.query,
-      results: r.data.results as KnowledgeDoc[],
-    }));
+  api.get("/api/knowledge/search", { params: { query, limit } })
+    .then((r) => ({ query: r.data.query, results: r.data.results as KnowledgeDoc[] }));
+
+export const fetchLearnedPatterns = (regime?: string) =>
+  api.get("/api/knowledge/patterns", { params: { regime } })
+    .then((r) => r.data as { patterns: string[]; stats: any });
 
 // ── Health ─────────────────────────────────────────────────────────
 

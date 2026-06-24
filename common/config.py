@@ -106,9 +106,10 @@ class Settings(BaseSettings):
     secret_key: str = "change-me-in-production"
     cors_origins: list[str] = ["http://localhost:3000"]
 
-    # ── API Server ───────────────────────────────────────────────
+    # ── API Server ────────────────────────────────────────────────
     api_host: str = ""
     api_port: int = 8888
+    api_workers: int = 4
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 

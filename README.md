@@ -1,124 +1,173 @@
-# Alpha Research Agent Platform v0.2
+# Alpha Research Factory v2.0
 
-AI-powered Alpha Research Platform — a multi-agent system for automated WorldQuant-style alpha factor discovery, evolution, backtesting, scoring, and portfolio optimization.
+> Next-generation AI-powered Alpha Research Platform — Multi-Agent System
 
-## Architecture
+## Architecture Overview
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│                     Frontend (React — TBD)                            │
-│  Dashboard │ Alpha Explorer │ Backtest Viewer │ Portfolio View        │
-└──────────────────────────┬───────────────────────────────────────────┘
-                           │ REST API
-┌──────────────────────────▼───────────────────────────────────────────┐
-│                   API Gateway (FastAPI)                               │
-│  /api/alpha/generate    /api/alpha/{id}/backtest                     │
-│  /api/alpha/{id}/score  /api/alpha/{id}/diagnose                     │
-│  /api/alpha/evolve      /api/portfolio/optimize                      │
-│  /api/knowledge/search  /api/alphas  /api/stats/dashboard            │
-└──┬───┬──────┬───────┬───────┬──────────┬───────┬─────────────────────┘
-   │   │      │       │       │          │       │
-  ┌▼──┐│  ┌──▼───┐ ┌─▼──┐ ┌─▼───┐  ┌────▼───┐ ┌─▼────┐
-  │Gen ││  │Backtest│ │Score│ │Evo │  │Portfolio│ │Auto │
-  │Agent││  │Engine │ │Model│ │Engine│  │Optimizer│ │Optim│
-  └────┘│  └──────┘ └──────┘ └─────┘  └────────┘ └──────┘
-        │
-  ┌─────▼──────────┐
-  │  Knowledge Base │ ← IMA OpenAPI RAG
-  │  (RAG)         │
-  └────────────────┘
-        │
-  ┌─────▼──────────┐    ┌──────────────────────┐
-  │  Data Engine    │    │  Storage Layer        │
-  │  Polars/NumPy   │    │  PostgreSQL │ Redis   │
-  └────────────────┘    └──────────────────────┘
+ ┌─────────────────────────────────────────────────────────────────────┐
+ │                    Quant IDE Frontend (React + AntD)                 │
+ │  Dashboard │ Pipeline │ Alpha Gen │ Evolution Lab │ Portfolio │ KB   │
+ └──────────────────────────────────┬──────────────────────────────────┘
+                                    │ REST API (FastAPI, :8888)
+ ┌──────────────────────────────────▼──────────────────────────────────┐
+ │                     Agent Orchestrator                               │
+ │  Pipeline: Analyst → Scientist → Generator → Backtest → Critic     │
+ │                → Doctor → Evolution → Portfolio                     │
+ └──┬───┬───────┬───────┬───────┬──────────┬───────┬──────────────────┘
+    │   │       │       │       │          │       │
+   ┌▼──┐│  ┌───▼──┐ ┌──▼──┐ ┌─▼───┐  ┌────▼───┐ ┌─▼────┐
+   │Market││ │Research│ │Alpha │ │Backtest│  │ Critic │ │Doctor│
+   │Analyst││ │Scientist│ │Gen v2│ │Agent   │  │Agent   │ │Agent │
+   └─────┘│  └──────┘ └──────┘ └──────┘  └────────┘ └──────┘
+          │
+   ┌─────▼──────────┐    ┌──────────────────────┐
+   │ Evolution Agent │    │ ML Engine            │
+   │ GA + Tree       │    │ Predictor + Embedder │
+   └────────────────┘    └──────────────────────┘
+          │
+   ┌─────▼──────────┐    ┌──────────────────────┐
+   │ Portfolio Agent │    │ Knowledge Base       │
+   │ Risk Controls   │    │ Enhanced RAG + Memory│
+   └────────────────┘    └──────────────────────┘
+          │
+   ┌─────▼──────────┐    ┌──────────────────────┐
+   │ RL Agent (PPO)  │    │ Version Control      │
+   │ Dynamic Weights │    │ Git-like History     │
+   └────────────────┘    └──────────────────────┘
+          │
+   ┌─────▼──────────────────────────────────────────┐
+   │  Storage: PostgreSQL │ Redis │ FAISS │ Polars  │
+   └────────────────────────────────────────────────┘
 ```
+
+## New in v2.0
+
+### 8 Specialized Agents
+| Agent | Role |
+|-------|------|
+| **Market Analyst** | Classify market regime (bull/bear/sideways/high_vol), assess liquidity, detect anomalies |
+| **Research Scientist** | Propose financial hypotheses, design factor logic, select research directions |
+| **Alpha Generator v2** | Knowledge-driven generation with AlphaDNA tracking and RAG augmentation |
+| **Backtest Agent** | Vectorized backtesting with Monte Carlo, leakage detection, regime decomposition |
+| **Critic Agent** | Attack alphas: overfitting, beta exposure, industry bias, data leakage, turnover risk |
+| **Alpha Doctor** | Deep diagnosis with targeted prescriptions for underperforming alphas |
+| **Evolution Agent** | Multi-objective genetic algorithm with evolution tree and diversity preservation |
+| **Portfolio Agent** | Multi-method optimization (Markowitz/Risk Parity/Black-Litterman) with risk constraints |
+
+### Key Upgrades
+- **AlphaDNA**: Every alpha carries a genetic blueprint (factor type, data source, logic, complexity, regime suitability)
+- **Alpha Memory**: Learn from past successes and failures — stores what works, when, and why
+- **Version Control**: Git-like tracking with lineage, diffs, and rollback
+- **ML Predictor**: Predict future alpha quality, IC decay, and lifespan
+- **Alpha Embedding**: Numerical embeddings for similarity search and deduplication
+- **RL Agent**: PPO-based dynamic portfolio weight adjustment
+- **Data Leakage Detector**: Automatic detection of look-ahead bias and sample contamination
+- **Monte Carlo Validation**: Permutation testing for statistical significance
+- **Regime-Aware Evaluation**: Performance decomposition by market condition
 
 ## Module Structure
 
 ```
 alpha_agent/
-├── data_engine/          # Market data ingestion, Polars operator computation
-├── alpha_generator/      # Knowledge-driven alpha expression generation
-├── evolution_engine/     # Genetic algorithm (mutation + crossover + elitism)
-├── backtester/           # Vectorized backtesting with IC/Sharpe/Fitness
-├── scorer/               # 5-dimension quality scoring model
-├── optimizer/            # Auto-optimizer + portfolio optimization
-├── knowledge_base/       # RAG with IMA OpenAPI integration
-├── ml_engine/            # XGBoost/LightGBM performance prediction
-├── rl_agent/             # PPO/SAC weight optimization
-├── api/                  # FastAPI REST endpoints
-├── common/               # Models, config, utils
-├── database/             # PostgreSQL schema
-├── tests/                # Unit + integration tests
-├── demo.py               # End-to-end MVP demo
-├── docker-compose.yml    # Full stack deployment
-├── Dockerfile
-├── requirements.txt
-└── .env.example
+├── agents/                 # 8 specialized agents
+│   ├── orchestrator.py     # Pipeline coordinator
+│   ├── market_analyst.py   # Market regime analysis
+│   ├── research_scientist.py # Hypothesis generation
+│   ├── alpha_generator_v2.py # Knowledge-driven generation
+│   ├── backtest_agent.py   # Enhanced backtesting
+│   ├── critic_agent.py     # Quality gate & leakage detection
+│   ├── alpha_doctor.py     # Diagnosis & prescription
+│   ├── evolution_agent.py  # Genetic algorithm
+│   ├── portfolio_agent.py  # Portfolio optimization
+│   └── rl_agent.py         # Reinforcement learning
+├── api/                    # FastAPI REST endpoints
+├── common/                 # Models, config, utils
+├── data_engine/            # OHLCV data + Feature Store
+├── evolution_engine/       # Legacy GA (kept for compat)
+├── knowledge_base/         # Enhanced RAG + Alpha Memory
+├── ml_engine/              # Alpha predictor + embedder
+├── optimizer/              # Legacy optimizer (kept for compat)
+├── scorer/                 # Quality scoring
+├── system/                 # Version control
+├── tests/                  # Test suite
+├── database/               # PostgreSQL schema
+└── frontend/               # React + AntD Quant IDE
 ```
 
 ## Tech Stack
 
-| Layer        | Technology                                          |
-| ------------ | --------------------------------------------------- |
-| Backend      | Python 3.11+, FastAPI, Uvicorn                      |
-| Computation  | Polars, NumPy, Pandas, Numba                        |
-| ML           | PyTorch, XGBoost, LightGBM, scikit-learn            |
-| RL           | Stable-Baselines3 (PPO/SAC)                         |
-| Database     | PostgreSQL 16                                       |
-| Cache        | Redis 7                                             |
-| Vector DB    | FAISS / Milvus                                      |
-| Knowledge    | IMA OpenAPI (RAG)                                   |
-| Infra        | Docker, Docker Compose                              |
-
-## Design Principles
-
-1. **Knowledge-driven generation** — Never random formula generation. Every alpha starts from RAG-retrieved knowledge + market state analysis + structured templates.
-2. **Anti-overfitting first** — Walk-forward validation, OOS testing, and complexity penalties built into scoring.
-3. **Bracket-safe evolution** — Genetic operators validate expression syntax at every step.
-4. **Modular and testable** — Each agent is independently testable with mock data.
-5. **Production-ready** — Docker deployment, structured logging, health checks.
+| Layer | Technology |
+|-------|-----------|
+| Backend | Python 3.11+, FastAPI, Uvicorn |
+| Frontend | React 18, Ant Design 5, TypeScript |
+| Computation | Polars, NumPy, Pandas |
+| ML | LightGBM, scikit-learn |
+| RL | Custom PPO (stable-baselines3 optional) |
+| Database | PostgreSQL 16 |
+| Cache | Redis 7 |
+| Vector Search | FAISS |
 
 ## Quick Start
 
 ```bash
-# 1. Clone and configure
+# 1. Configure
 cd alpha_agent
 cp .env.example .env
-# Edit .env with your IMA/OpenAI keys
 
-# 2. Run demo (no Docker needed)
-python demo.py
+# 2. Start backend
+python -m uvicorn api.main:app --host 0.0.0.0 --port 8888 --reload
 
-# 3. Or deploy with Docker
-docker-compose up --build
+# 3. Start frontend
+cd frontend && npm install && npm start
 
-# 4. Access API
-curl http://localhost:8000/health
+# 4. Open http://localhost:3000
 ```
 
 ## API Endpoints
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/health` | Health check |
-| POST | `/api/alpha/generate` | Generate alpha expressions |
-| POST | `/api/alpha/{id}/backtest` | Run backtest |
-| POST | `/api/alpha/{id}/score` | Quality score |
-| POST | `/api/alpha/{id}/diagnose` | Diagnose & propose fixes |
-| POST | `/api/alpha/evolve` | Evolution optimization |
-| POST | `/api/portfolio/optimize` | Portfolio weight optimization |
-| GET | `/api/alphas` | List alphas |
-| GET | `/api/knowledge/search` | Search knowledge base |
-| GET | `/api/stats/dashboard` | Dashboard stats |
+| GET | `/health` | Health check (v2.0) |
+| POST | `/api/pipeline/run` | **NEW** Full research pipeline |
+| POST | `/api/alpha/generate` | Generate with research directions |
+| POST | `/api/research/directions` | **NEW** Get research hypotheses |
+| POST | `/api/alpha/{id}/backtest` | Enhanced backtest (MC + leakage) |
+| POST | `/api/alpha/{id}/critique` | **NEW** Comprehensive critique |
+| POST | `/api/alpha/{id}/diagnose` | Alpha Doctor diagnosis |
+| POST | `/api/alpha/{id}/predict` | **NEW** ML quality prediction |
+| POST | `/api/alpha/{id}/embed` | **NEW** Generate embedding |
+| POST | `/api/alpha/evolve` | Evolution with tree tracking |
+| POST | `/api/portfolio/optimize` | Portfolio with risk constraints |
+| POST | `/api/rl/train` | **NEW** RL training |
+| POST | `/api/alpha/{id}/version/commit` | **NEW** Version control commit |
+| GET | `/api/alpha/{id}/versions` | **NEW** Version history |
+| GET | `/api/versions/list` | **NEW** All version logs |
+| GET | `/api/knowledge/patterns` | **NEW** Learned patterns |
+| GET | `/api/alphas` | List with filters |
+| GET | `/api/stats/dashboard` | Overview statistics |
 
 ## Pipeline Flow
 
 ```
-Generate → Backtest → Score → Rank → Optimize → Evolve → Re-test
-                                              ↓
-                                        Underperform?
-                                              ↓
-                                    Diagnose → Modify → Re-test
+1. Market Analyst → classify regime, assess conditions
+2. Research Scientist → propose hypotheses for current regime
+3. Alpha Generator → instantiate formulas from hypotheses + knowledge
+4. Backtest Agent → vectorized IC/Sharpe/Monte Carlo evaluation
+5. Critic Agent → attack: overfitting, leakage, beta exposure
+6. Alpha Doctor → diagnose failures, prescribe fixes
+7. Evolution Agent → genetic optimization of surviving alphas
+8. ML Predictor → predict future quality and lifespan
+9. Portfolio Agent → combine top alphas with risk constraints
+10. RL Agent → dynamically adjust weights over time
 ```
+
+## Design Principles
+
+1. **Research-first generation** — Every alpha starts from a financial hypothesis, not random formulas
+2. **Multi-agent critique** — Independent agents attack and validate before approval
+3. **AlphaDNA tracking** — Full genetic blueprint for every alpha
+4. **Continual learning** — Alpha Memory stores what works and what fails
+5. **Version control** — Immutable history with lineage and rollback
+6. **Anti-overfitting** — Monte Carlo, walk-forward, OOS, complexity penalties
+7. **Risk-aware portfolio** — Beta/industry/market-cap neutrality constraints
