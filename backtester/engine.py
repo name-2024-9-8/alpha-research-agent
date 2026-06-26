@@ -6,9 +6,11 @@ Includes anti-overfitting: walk-forward, OOS testing, time-split validation.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import numpy as np
@@ -37,6 +39,10 @@ class BacktestEngine:
     5. Walk-forward validation (5-fold)
     6. Out-of-sample train/test split
     """
+
+    # Shared synthetic data cache (same seed → same data)
+    _data_cache: Optional[pl.DataFrame] = None
+    _data_cache_key: Optional[str] = None  # track (source, symbols, file_path) to invalidate cache
 
     def __init__(self, commission: float = 0.001, slippage: float = 0.001):
         self.commission = commission
@@ -100,40 +106,114 @@ class BacktestEngine:
     # ── Data Loading ───────────────────────────────────────────────
 
     def _load_data(self, request: BacktestRequest) -> pl.DataFrame:
-        """Load market data. In production: fetch from DataEngine."""
-        try:
-            from data_engine.engine import SyntheticDataSource
-            return SyntheticDataSource.generate(n_symbols=500, n_days=1200, seed=42)
-        except ImportError:
-            return self._generate_synthetic(request)
+        """Load market data. Supports synthetic, CSV, Parquet, AKShare, Tushare."""
+        # Synthetic is handled directly; real data sources use caching
+        if request.data_source == "synthetic":
+            if BacktestEngine._data_cache is None:
+                try:
+                    from data_engine.engine import SyntheticDataSource
+                    BacktestEngine._data_cache = SyntheticDataSource.generate(n_symbols=200, n_days=500, seed=42)
+                except ImportError:
+                    BacktestEngine._data_cache = self._generate_synthetic(request)
+            return BacktestEngine._data_cache
+
+        # Cache key includes source type and symbols/file to invalidate cache
+        cache_key = f"{request.data_source}:{hashlib.md5(str((request.symbols, request.file_path)).encode()).hexdigest()[:8]}"
+
+        if BacktestEngine._data_cache_key != cache_key:
+            BacktestEngine._data_cache = None
+            BacktestEngine._data_cache_key = None
+
+        if BacktestEngine._data_cache is None:
+            try:
+                BacktestEngine._data_cache = self._fetch_real_data(request)
+            except Exception as e:
+                logger.warning("Real data fetch failed (%s): %s. Falling back to synthetic.", request.data_source, e)
+                BacktestEngine._data_cache = self._generate_synthetic(request)
+
+        return BacktestEngine._data_cache
+
+    def _fetch_real_data(self, request: BacktestRequest) -> pl.DataFrame:
+        """Fetch real market data based on data_source setting."""
+        source = request.data_source
+
+        if source == "parquet":
+            path = request.file_path or "data/market_data.parquet"
+            return pl.read_parquet(path).sort(["date", "symbol"])
+
+        elif source == "csv":
+            path = request.file_path or "data/market_data.csv"
+            df = pl.read_csv(path)
+            if "date" in df.columns:
+                df = df.with_columns(pl.col("date").str.to_date())
+            return df.sort(["date", "symbol"])
+
+        elif source == "akshare":
+            from data_engine.engine import AKShareDataSource
+            ak = AKShareDataSource()
+            symbols = request.symbols or []
+            if not symbols:
+                # Default: CSI 300 constituents (sample of liquid stocks)
+                symbols = [f"sh{i:06d}" for i in range(1001, 1011)]
+            return ak.fetch_a_share(
+                symbols=symbols,
+                start=request.start_date.replace("-", ""),
+                end=request.end_date.replace("-", ""),
+            )
+
+        elif source == "tushare":
+            from data_engine.engine import TushareDataSource
+            token = os.environ.get("TUSHARE_TOKEN", "")
+            ts = TushareDataSource(token)
+            symbols = request.symbols or []
+            if not symbols:
+                symbols = ["000001.SZ", "600000.SH", "000858.SZ", "600036.SH", "000333.SZ"]
+            return ts.fetch_daily(
+                symbols=symbols,
+                start=request.start_date.replace("-", ""),
+                end=request.end_date.replace("-", ""),
+            )
+
+        elif source == "synthetic":
+            # Already handled by _generate_synthetic fallback
+            raise ValueError(f"data_source='synthetic' is handled by fallback, use other sources for real data")
+        else:
+            raise ValueError(f"Unknown data source: {source}")
 
     @staticmethod
     def _generate_synthetic(request: BacktestRequest) -> pl.DataFrame:
-        """Fallback synthetic data generator."""
+        """Fallback synthetic data generator. All symbols share the same trading calendar."""
         rng = np.random.RandomState(42)
-        start = datetime.strptime(request.start_date, "%Y-%m-%d")
+        start_date = datetime.strptime(request.start_date, "%Y-%m-%d")
         n_days = 1000
         n_symbols = 500
+
+        # Build a shared trading calendar (skip weekends)
+        trading_dates = []
+        current = start_date
+        while len(trading_dates) < n_days:
+            if current.weekday() < 5:  # Mon-Fri
+                trading_dates.append(current)
+            current += timedelta(days=1)
 
         records = []
         for sym_idx in range(min(n_symbols, 200)):
             sym = f"SYM_{sym_idx:04d}"
             price = 100.0 + rng.uniform(10, 200)
-            for day in range(n_days):
+            for day_idx, date in enumerate(trading_dates):
                 ret = rng.normal(0.0002, 0.02)
                 price *= (1 + ret)
+                intraday_vol = abs(ret) * rng.uniform(0.5, 2.0)
                 records.append({
-                    "date": start.strftime("%Y-%m-%d"),
+                    "date": date.strftime("%Y-%m-%d"),
                     "symbol": sym,
-                    "open": round(price * 1.001, 4),
-                    "high": round(price * 1.005, 4),
-                    "low": round(price * 0.995, 4),
+                    "open": round(price * (1 + rng.uniform(-intraday_vol, intraday_vol * 0.5)), 4),
+                    "high": round(price * (1 + intraday_vol), 4),
+                    "low": round(price * (1 - intraday_vol), 4),
                     "close": round(price, 4),
-                    "volume": int(1e6 * abs(rng.normal(1, 0.3))),
+                    "volume": max(1000, int(1e6 * abs(rng.normal(1, 0.3)))),
+                    "turnover": round(abs(rng.normal(0.02, 0.01)), 6),
                 })
-                start_str = start.strftime("%Y-%m-%d")
-                from datetime import timedelta
-                start = start + timedelta(days=1)
 
         df = pl.DataFrame(records)
         if "date" in df.columns:
@@ -145,77 +225,176 @@ class BacktestEngine:
     def _compute_factor(self, df: pl.DataFrame, expression: str) -> pl.Series:
         """
         Evaluate an alpha expression on OHLCV data using Polars.
-        Supports: rank, ts_*, group_*, arithmetic operators.
+        Sorts by symbol+date so that rolling time-series operators
+        operate within each symbol (no cross-symbol contamination).
+        Handles cross-sectional rank in two steps to avoid nested .over() issues.
         """
         expr_lower = expression.lower().strip()
 
-        # Strategy: parse operator patterns and compute step by step
+        # Sort by symbol first so rolling ops stay within each stock
+        df_sorted = df.sort(["symbol", "date"])
+
         try:
-            return self._eval_expression(df, expr_lower)
+            result_expr, needs_cross_rank = self._build_eval_expr(df_sorted, expr_lower)
+            if needs_cross_rank:
+                # Two-step: compute inner factor first, then rank cross-sectionally
+                df_with_factor = df_sorted.with_columns(result_expr.alias("_factor"))
+                return df_with_factor.with_columns(
+                    pl.col("_factor").rank(method="average", descending=True).over("date").alias("_factor_ranked")
+                ).get_column("_factor_ranked")
+            else:
+                return df_sorted.with_columns(result_expr.alias("_factor")).get_column("_factor")
         except Exception as e:
-            logger.warning("Expression evaluation failed for '%s': %s. Falling back to rank(close).", expression, e)
-            return df.with_columns(
+            logger.warning("Expression evaluation failed for '%s': %s. Falling back to cross-sectional rank(close).", expression, e)
+            return df_sorted.with_columns(
                 pl.col("close").rank(method="average", descending=True).over("date").alias("_factor")
             ).get_column("_factor")
 
-    def _eval_expression(self, df: pl.DataFrame, expr: str) -> pl.Series:
-        """Parse and evaluate a simplified alpha expression string."""
-        # Handle outer rank()
-        if expr.startswith("rank(") and expr.endswith(")"):
+    def _build_eval_expr(self, df: pl.DataFrame, expr: str) -> tuple[pl.Expr, bool]:
+        """Build a Polars Expr for the expression, operating on df.
+
+        Returns:
+            (expression, needs_cross_rank): if needs_cross_rank is True, the
+            caller (_compute_factor) must do a two-step evaluation: first
+            compute the inner factor, then rank it cross-sectionally.
+            This avoids Polars' limitation with nested .over() calls.
+        """
+        expr = expr.strip()
+
+        # Strip outer parentheses so arithmetic parsing works correctly
+        expr = self._strip_outer_parens(expr)
+
+        # Handle outer rank() — cross-sectional rank over date
+        if self._is_outer_call(expr, "rank"):
             inner = self._extract_inner(expr)
-            inner_val = self._eval_expression(df, inner)
-            return inner_val.rank(method="average", descending=True)
+            inner_expr, _ = self._build_eval_expr(df, inner)
+            # Return the inner expr + flag so _compute_factor does two-step ranking
+            return (inner_expr, True)
 
         # Handle arithmetic: +/-/*/ between two expressions
         arith = self._try_parse_arithmetic(expr)
         if arith is not None:
             left, op, right = arith
-            lv = self._eval_expression(df, left)
-            rv = self._eval_expression(df, right)
+            le, _ = self._build_eval_expr(df, left)
+            re_, _ = self._build_eval_expr(df, right)
             if op == "+":
-                return lv + rv
+                return (le + re_, False)
             elif op == "-":
-                return lv - rv
+                return (le - re_, False)
             elif op == "*":
-                return lv * rv
+                return (le * re_, False)
             elif op == "/":
-                return (lv / (rv.abs() + 1e-10))
+                return (le / (re_ + 1e-10), False)
+
+        # Handle unary minus: -expr (but not -1 * expr which is handled below)
+        neg_single = re.match(r'^-(?!\d)(.+)$', expr)
+        if neg_single:
+            inner_expr, _ = self._build_eval_expr(df, neg_single.group(1))
+            return (inner_expr * -1, False)
 
         # Handle -1 * expr
         neg_match = re.match(r'^-1\s*\*\s*(.+)$', expr)
         if neg_match:
-            inner = self._eval_expression(df, neg_match.group(1))
-            return inner * -1
+            inner_expr, _ = self._build_eval_expr(df, neg_match.group(1))
+            return (inner_expr * -1, False)
 
-        # Handle ts_* operators
+        # Handle ts_* operators — only when the ENTIRE expr is one ts_* call
         for ts_op in ["ts_decay_linear", "ts_std_dev", "ts_zscore", "ts_mean", "ts_sum",
                        "ts_min", "ts_max", "ts_rank", "ts_delta", "ts_ir", "ts_skewness"]:
-            pattern = rf'{ts_op}\(([^(),]+(?:\([^()]*\))?),\s*(\d+)\)'
-            m = re.search(pattern, expr)
+            pattern = rf'^{ts_op}\(([^(),]+(?:\([^()]*\))?),\s*(\d+)\)$'
+            m = re.match(pattern, expr)
             if m:
                 feat = m.group(1).strip()
                 window = int(m.group(2))
-                val = self._resolve_feature(df, feat)
-                return self._apply_ts_op(val, ts_op, window)
+                # Recursively build the inner expression (supports nested ts calls)
+                val, _ = self._build_eval_expr(df, feat)
+                return (self._apply_ts_op_expr(val, ts_op, window), False)
 
         # Handle group_* operators
         for grp_op in ["group_rank", "group_normalize"]:
-            pattern = rf'{grp_op}\(([^(),]+)\)'
-            m = re.search(pattern, expr)
+            pattern = rf'^{grp_op}\(([^(),]+)\)$'
+            m = re.match(pattern, expr)
             if m:
                 feat = m.group(1).strip()
-                val = self._resolve_feature(df, feat)
+                val, _ = self._build_eval_expr(df, feat)
                 if grp_op == "group_rank":
-                    return val.rank(method="average", descending=True)
+                    return (val.rank(method="average", descending=True).over("date"), False)
 
-        # Handle abs(), sign(), scale()
-        if expr.startswith("abs(") and expr.endswith(")"):
-            return self._resolve_feature(df, self._extract_inner(expr)).abs()
-        if expr.startswith("sign(") and expr.endswith(")"):
-            return self._resolve_feature(df, self._extract_inner(expr)).sign()
+        # Handle abs(), sign()
+        if self._is_outer_call(expr, "abs"):
+            inner = self._extract_inner(expr)
+            inner_expr, _ = self._build_eval_expr(df, inner)
+            return (inner_expr.abs(), False)
+        if self._is_outer_call(expr, "sign"):
+            inner = self._extract_inner(expr)
+            inner_expr, _ = self._build_eval_expr(df, inner)
+            return (inner_expr.sign(), False)
 
         # Direct feature
-        return self._resolve_feature(df, expr)
+        return (self._resolve_feature_expr(expr), False)
+
+    @staticmethod
+    def _expr_ema(col: pl.Expr, span: int) -> pl.Expr:
+        """Compute exponential moving average."""
+        return col.ewm_mean(span=span, adjust=False)
+
+    @staticmethod
+    def _expr_rsi(column: str, window: int) -> pl.Expr:
+        """Compute RSI using rolling window."""
+        delta = pl.col(column).diff()
+        gain = delta.clip(lower_bound=0.0)
+        loss = (-delta).clip(lower_bound=0.0)
+        avg_gain = gain.rolling_mean(window)
+        avg_loss = loss.rolling_mean(window)
+        rs = avg_gain / (avg_loss + 1e-10)
+        return 100 - (100 / (1 + rs))
+
+    def _resolve_feature_expr(self, name: str) -> pl.Expr:
+        """Resolve a feature name to a Polars Expr (without .over grouping).
+        The caller (_apply_ts_op_expr or _build_eval_expr) handles grouping."""
+        name = name.strip().lower()
+        if name == "close":
+            return pl.col("close").cast(pl.Float64)
+        elif name == "open":
+            return pl.col("open").cast(pl.Float64)
+        elif name == "high":
+            return pl.col("high").cast(pl.Float64)
+        elif name == "low":
+            return pl.col("low").cast(pl.Float64)
+        elif name == "volume":
+            return pl.col("volume").cast(pl.Float64)
+        elif name == "turnover":
+            return pl.col("turnover").cast(pl.Float64)
+        elif name == "returns":
+            return (pl.col("close").pct_change(1)).cast(pl.Float64)
+        # Extended features: return bare Expr, grouping handled by caller
+        elif name == "rsi":
+            return self._expr_rsi("close", 14)
+        elif name == "macd":
+            return self._expr_ema(pl.col("close"), 12) - self._expr_ema(pl.col("close"), 26)
+        elif name == "bollinger_upper":
+            ma = pl.col("close").rolling_mean(20)
+            std = pl.col("close").rolling_std(20)
+            return (ma + 2.0 * std).cast(pl.Float64)
+        elif name == "bollinger_lower":
+            ma = pl.col("close").rolling_mean(20)
+            std = pl.col("close").rolling_std(20)
+            return (ma - 2.0 * std).cast(pl.Float64)
+        elif name == "realized_vol":
+            ret = pl.col("close").pct_change(1).cast(pl.Float64)
+            return ret.rolling_std(20)
+        elif name == "volume_ratio":
+            vol = pl.col("volume").cast(pl.Float64)
+            adv = vol.rolling_mean(20)
+            return (vol / (adv + 1e-10)).cast(pl.Float64)
+        elif name == "momentum":
+            return (pl.col("close") / pl.col("close").shift(20) - 1).cast(pl.Float64)
+        elif name == "zscore":
+            ma = pl.col("close").rolling_mean(20)
+            std = pl.col("close").rolling_std(20)
+            return ((pl.col("close") - ma) / (std + 1e-10)).cast(pl.Float64)
+        else:
+            raise ValueError(f"Unknown feature: {name}")
 
     def _resolve_feature(self, df: pl.DataFrame, name: str) -> pl.Series:
         """Resolve a feature name (close, volume, returns, etc.) to a Series."""
@@ -233,54 +412,110 @@ class BacktestEngine:
         elif name == "turnover":
             return df.get_column("turnover").cast(pl.Float64)
         elif name == "returns":
-            return df.get_column("close").pct_change(1).over("symbol").cast(pl.Float64)
+            return df.with_columns(
+                (pl.col("close").pct_change(1).over("symbol")).alias("_returns")
+            ).get_column("_returns").cast(pl.Float64)
         else:
             raise ValueError(f"Unknown feature: {name}")
 
     @staticmethod
-    def _apply_ts_op(series: pl.Series, operator: str, window: int) -> pl.Series:
-        """Apply a time-series operator to a single series."""
+    def _apply_ts_op_expr(val: pl.Expr, operator: str, window: int) -> pl.Expr:
+        """Apply a time-series operator as a Polars Expr, grouped by symbol.
+        Wraps the entire expression in .over("symbol") to ensure correct
+        per-symbol time-series computation."""
+        wrapped = val.over("symbol")
         if operator == "ts_mean":
-            return series.rolling_mean(window_size=window)
+            return wrapped.rolling_mean(window_size=window)
         elif operator == "ts_std_dev":
-            return series.rolling_std(window_size=window)
+            return wrapped.rolling_std(window_size=window)
         elif operator == "ts_zscore":
-            mean = series.rolling_mean(window)
-            std = series.rolling_std(window) + 1e-10
-            return (series - mean) / std
+            mean = wrapped.rolling_mean(window)
+            std = wrapped.rolling_std(window) + 1e-10
+            return (wrapped - mean) / std
         elif operator == "ts_rank":
-            return series.rolling_rank(window_size=window)
+            return wrapped.rolling_rank(window_size=window)
         elif operator == "ts_delta":
-            return series.diff(window)
+            return wrapped.diff(window)
         elif operator == "ts_sum":
-            return series.rolling_sum(window_size=window)
+            return wrapped.rolling_sum(window_size=window)
         elif operator == "ts_min":
-            return series.rolling_min(window_size=window)
+            return wrapped.rolling_min(window_size=window)
         elif operator == "ts_max":
-            return series.rolling_max(window_size=window)
+            return wrapped.rolling_max(window_size=window)
         elif operator == "ts_decay_linear":
-            return series.rolling_mean(window_size=window)
+            return wrapped.rolling_mean(window_size=window)
         elif operator == "ts_ir":
-            mean_r = series.rolling_mean(window)
-            std_r = series.rolling_std(window) + 1e-10
+            mean_r = wrapped.rolling_mean(window)
+            std_r = wrapped.rolling_std(window) + 1e-10
             return mean_r / std_r
+        elif operator == "ts_skewness":
+            return wrapped.rolling_skew(window_size=window)
         else:
             raise ValueError(f"Unknown TS operator: {operator}")
 
+    def _strip_outer_parens(self, expr: str) -> str:
+        """Remove one layer of outer parentheses if balanced.
+
+        '(a + b)' -> 'a + b'
+        '((a))' -> '(a)'
+        '(a) + b' -> '(a) + b'  (no outer pair)
+        """
+        if not expr.startswith("(") or not expr.endswith(")"):
+            return expr
+        depth = 0
+        for i, ch in enumerate(expr):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            if depth == 0 and i < len(expr) - 1:
+                # Closed before the end — not wrapping the whole expr
+                return expr
+        if depth == 0:
+            return expr[1:-1]
+        return expr
+
+    @staticmethod
     @staticmethod
     def _extract_inner(expr: str) -> str:
-        """Extract content inside outermost parentheses."""
-        if expr.startswith("("):
-            depth = 0
-            for i, ch in enumerate(expr):
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
+        """Extract content inside outermost parentheses of a function call."""
+        # Find the matching close paren for the opening paren at position 5 (after 'rank(', 'abs(', etc.)
+        depth = 0
+        start = expr.index("(")
+        for i in range(start, len(expr)):
+            if expr[i] == "(":
+                depth += 1
+            elif expr[i] == ")":
+                depth -= 1
                 if depth == 0:
-                    return expr[1:i]
-        # Simple strip
+                    return expr[start + 1:i]
+        # Fallback: simple strip
         return expr[5:-1]
+
+    @staticmethod
+    def _is_outer_call(expr: str, func_name: str) -> bool:
+        """Check if expr is wrapped by func_name(...) at the top level.
+
+        Ensures the opening '(' at position len(func_name)+1 matches the
+        closing ')' at the very end, so 'rank(a) * ts_mean(b, 5)' correctly
+        returns False while 'rank(x)' returns True.
+        """
+        prefix = func_name + "("
+        if not expr.startswith(prefix):
+            return False
+        if not expr.endswith(")"):
+            return False
+        # Verify the closing ')' matches the opening '(' of the function call
+        depth = 0
+        start = len(func_name)
+        for i in range(start, len(expr)):
+            if expr[i] == "(":
+                depth += 1
+            elif expr[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    return i == len(expr) - 1
+        return False
 
     @staticmethod
     def _try_parse_arithmetic(expr: str) -> Optional[tuple[str, str, str]]:
@@ -301,6 +536,11 @@ class BacktestEngine:
                 right = expr[i+1:].lstrip()
                 if left and right:
                     return (left, "*", right)
+            elif depth == 0 and ch == "/" and i > 0 and i < len(expr) - 1:
+                left = expr[:i].rstrip()
+                right = expr[i+1:].lstrip()
+                if left and right:
+                    return (left, "/", right)
         return None
 
     # ── Metrics Computation ────────────────────────────────────────
@@ -318,10 +558,11 @@ class BacktestEngine:
         if fr_col not in df_with_factor.columns:
             fr_col = "forward_return"
 
-        # Daily IC and Rank IC
+        # Daily IC and Rank IC + real turnover
         daily_ic = []
         daily_ric = []
-        daily_turnover_est = []
+        daily_top_ids = []  # Track which stocks are in top decile each day
+        daily_bottom_ids = []
 
         for date_val, grp in df_with_factor.group_by("date", maintain_order=True):
             fr = grp.get_column(fr_col).to_numpy()
@@ -341,11 +582,16 @@ class BacktestEngine:
             daily_ic.append(ic)
             daily_ric.append(ric)
 
-            # Turnover estimate: fraction of stocks changing decile
-            if len(daily_ic) > 0:
-                prev_decile = np.zeros(len(fv_v))
-                curr_decile = np.zeros(len(fv_v))
-                daily_turnover_est.append(0.2)  # Approximation
+            # Track top/bottom decile membership for real turnover
+            sorted_idx = np.argsort(fv_v)
+            n = len(sorted_idx)
+            top_n = max(1, n // 10)
+            bottom_n = top_n
+            # Map back to original indices for this date
+            top_indices = set(sorted_idx[-top_n:].tolist())
+            bottom_indices = set(sorted_idx[:bottom_n].tolist())
+            daily_top_ids.append(top_indices)
+            daily_bottom_ids.append(bottom_indices)
 
         daily_ic = np.array(daily_ic)
         daily_ric = np.array(daily_ric)
@@ -381,8 +627,21 @@ class BacktestEngine:
         dd = (cum - running_max)
         max_dd = float(np.min(dd)) if len(dd) > 0 else 0.0
 
-        # Turnover: estimated as fraction of positions rebalanced
-        turnover = 0.2 + abs(ic_mean) * 2  # Higher IC -> slightly higher turnover
+        # Real turnover: fraction of positions that changed between consecutive days
+        turnover = 0.0
+        if len(daily_top_ids) > 1:
+            change_count = 0
+            total_pairs = 0
+            for i in range(1, len(daily_top_ids)):
+                # Top decile churn
+                prev_union = daily_top_ids[i - 1] | daily_bottom_ids[i - 1]
+                curr_union = daily_top_ids[i] | daily_bottom_ids[i]
+                changed = len((prev_union ^ curr_union))  # symmetric difference
+                total = max(len(prev_union) + len(curr_union), 1)
+                change_count += changed / total
+                total_pairs += 1
+            if total_pairs > 0:
+                turnover = change_count / total_pairs
 
         # Fitness (WorldQuant style)
         fitness = abs(ic_ir) * np.sqrt(252) * (1 - turnover)
@@ -423,18 +682,39 @@ class BacktestEngine:
     def _walk_forward(
         self, df: pl.DataFrame, factor: pl.Series, n_folds: int = 5
     ) -> list[float]:
-        """Split data into folds and compute IC IR per fold."""
+        """Split data into folds by date and compute IC IR per fold."""
         fv = factor.to_numpy() if isinstance(factor, pl.Series) else np.array(factor)
         fr_col = "fr_1d" if "fr_1d" in df.columns else "forward_return"
         fr = df.get_column(fr_col).to_numpy()
+        dates = df.get_column("date").to_numpy() if "date" in df.columns else None
 
-        fold_size = len(fv) // n_folds
+        # Get unique sorted dates
+        if dates is not None:
+            unique_dates = sorted(set(dates))
+        else:
+            # Fallback: use array-position split (should not happen)
+            unique_dates = list(range(len(fv)))
+
+        if len(unique_dates) < n_folds:
+            return [0.0] * n_folds
+
+        fold_size = len(unique_dates) // n_folds
         scores = []
+
         for i in range(n_folds):
-            start = i * fold_size
-            end = start + fold_size if i < n_folds - 1 else len(fv)
-            fold_fv = fv[start:end]
-            fold_fr = fr[start:end]
+            if i < n_folds - 1:
+                fold_dates = set(unique_dates[i * fold_size:(i + 1) * fold_size])
+            else:
+                fold_dates = set(unique_dates[i * fold_size:])
+
+            # Mask for this fold's dates
+            if dates is not None:
+                fold_mask = np.array([d in fold_dates for d in dates])
+            else:
+                fold_mask = np.ones(len(fv), dtype=bool)
+
+            fold_fv = fv[fold_mask]
+            fold_fr = fr[fold_mask]
 
             valid = ~(np.isnan(fold_fv) | np.isnan(fold_fr))
             fv_v, fr_v = fold_fv[valid], fold_fr[valid]
@@ -443,26 +723,61 @@ class BacktestEngine:
                 scores.append(0.0)
                 continue
 
-            ic = float(np.corrcoef(fv_v, fr_v)[0, 1])
-            ic_s = float(np.std(fv_v))
-            scores.append(round(ic / (ic_s * 0.01 + 1e-10), 4))
+            # IC IR for this fold
+            ic_vals = []
+            # Compute daily IC within this fold
+            fold_df = df.with_columns(pl.Series("_fv", fv))
+            for date_val, grp in fold_df.group_by("date", maintain_order=True):
+                fr_d = grp.get_column(fr_col).to_numpy()
+                fv_d = grp.get_column("_fv").to_numpy()
+                v = ~(np.isnan(fr_d) | np.isnan(fv_d))
+                if len(fr_d[v]) > 10:
+                    c = float(np.corrcoef(fv_d[v], fr_d[v])[0, 1])
+                    ic_vals.append(c)
+
+            ic_arr = np.array(ic_vals)
+            if len(ic_arr) > 1 and np.std(ic_arr) > 1e-10:
+                scores.append(round(float(np.mean(ic_arr) / np.std(ic_arr)), 4))
+            else:
+                scores.append(0.0)
         return scores
 
     # ── Out-of-Sample Split ────────────────────────────────────────
 
     def _oos_split(self, df: pl.DataFrame, factor: pl.Series) -> tuple[Optional[float], Optional[float]]:
-        """70/30 train/test split for OOS validation."""
+        """70/30 train/test split by date for OOS validation."""
         fv = factor.to_numpy() if isinstance(factor, pl.Series) else np.array(factor)
         fr_col = "fr_1d" if "fr_1d" in df.columns else "forward_return"
         fr = df.get_column(fr_col).to_numpy()
+        dates = df.get_column("date").to_numpy() if "date" in df.columns else None
 
-        split = int(len(fv) * 0.7)
-        train_valid = ~(np.isnan(fv[:split]) | np.isnan(fr[:split]))
-        test_valid = ~(np.isnan(fv[split:]) | np.isnan(fr[split:]))
+        if dates is None or len(set(dates)) < 10:
+            # Fallback: array-position split
+            split = int(len(fv) * 0.7)
+            train_valid = ~(np.isnan(fv[:split]) | np.isnan(fr[:split]))
+            test_valid = ~(np.isnan(fv[split:]) | np.isnan(fr[split:]))
+            train_ic = float(np.corrcoef(fv[:split][train_valid], fr[:split][train_valid])[0, 1]) \
+                if train_valid.sum() > 10 else None
+            test_ic = float(np.corrcoef(fv[split:][test_valid], fr[split:][test_valid])[0, 1]) \
+                if test_valid.sum() > 10 else None
+            return train_ic, test_ic
 
-        train_ic = float(np.corrcoef(fv[:split][train_valid], fr[:split][train_valid])[0, 1]) \
+        unique_dates = sorted(set(dates))
+        split_idx = int(len(unique_dates) * 0.7)
+        train_dates = set(unique_dates[:split_idx])
+
+        train_mask = np.array([d in train_dates for d in dates])
+        test_mask = ~train_mask
+
+        train_fv, train_fr = fv[train_mask], fr[train_mask]
+        test_fv, test_fr = fv[test_mask], fr[test_mask]
+
+        train_valid = ~(np.isnan(train_fv) | np.isnan(train_fr))
+        test_valid = ~(np.isnan(test_fv) | np.isnan(test_fr))
+
+        train_ic = float(np.corrcoef(train_fv[train_valid], train_fr[train_valid])[0, 1]) \
             if train_valid.sum() > 10 else None
-        test_ic = float(np.corrcoef(fv[split:][test_valid], fr[split:][test_valid])[0, 1]) \
+        test_ic = float(np.corrcoef(test_fv[test_valid], test_fr[test_valid])[0, 1]) \
             if test_valid.sum() > 10 else None
 
         return train_ic, test_ic

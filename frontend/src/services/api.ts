@@ -233,8 +233,21 @@ export interface BacktestParams {
 }
 
 export const runBacktest = (alphaId: string, params: Omit<BacktestParams, "alpha_id">) =>
-  api.post(`/api/alpha/${alphaId}/backtest`, { ...params, alpha_id: alphaId })
+  api.post(`/api/alpha/${alphaId}/backtest`, { ...params } as BacktestParams)
     .then((r) => r.data as { result: BacktestResult; warnings: string[] });
+
+// ── Scoring ────────────────────────────────────────────────────────
+
+export interface ScoreParams {
+  alpha_id: string;
+  expression: string;
+  backtest_metrics: Record<string, number>;
+  correlations?: Record<string, number>;
+}
+
+export const scoreAlpha = (params: ScoreParams) =>
+  api.post(`/api/alpha/${params.alpha_id}/score`, params)
+    .then((r) => r.data as AlphaQualityScore);
 
 // ── Critique ───────────────────────────────────────────────────────
 

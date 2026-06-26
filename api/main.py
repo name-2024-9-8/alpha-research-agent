@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 
 from agents.alpha_doctor import AlphaDoctorAgent
@@ -65,6 +66,15 @@ app = FastAPI(
     title=settings.app_name + " v2.0",
     description="AI-Powered Alpha Research Factory — Multi-Agent System",
     version="2.0.0",
+)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # ── Services ───────────────────────────────────────────────────────
@@ -127,6 +137,9 @@ async def api_run_pipeline(req: PipelineRequest):
         do_critic=req.do_critic,
         do_evolve=req.do_evolve,
         do_predict=req.do_predict,
+        data_source=req.data_source,
+        symbols=req.symbols,
+        file_path=req.file_path,
     )
     return results
 
@@ -180,6 +193,18 @@ def api_backtest(alpha_id: str, req: BacktestRequest):
 
 
 # ── Critique ───────────────────────────────────────────────────────
+
+@app.post("/api/alpha/{alpha_id}/score", response_model=ScoreResponse)
+def api_score_alpha(alpha_id: str, req: ScoreRequest):
+    """Score alpha quality based on backtest metrics."""
+    if req.alpha_id != alpha_id:
+        raise HTTPException(status_code=400, detail="alpha_id mismatch")
+    score = legacy_scorer.score(req)
+    _score_store[alpha_id] = score.score
+    if alpha_id in _alpha_store:
+        _alpha_store[alpha_id].fitness = score.score.overall
+    return score
+
 
 @app.post("/api/alpha/{alpha_id}/critique", response_model=CritiqueResponse)
 def api_critique(alpha_id: str, req: CritiqueRequest):

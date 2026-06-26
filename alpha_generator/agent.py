@@ -132,7 +132,13 @@ OPERATOR_TEMPLATES: dict[str, dict] = {
     },
 }
 
-FEATURE_POOL = ["close", "open", "high", "low", "volume", "returns", "turnover"]
+# NOTE: Extended feature pool. Currently only close/open/high/low/volume/returns/turnover
+# are supported by the backtester's _resolve_feature_expr. To use the extra features
+# (rsi, macd, bollinger_upper, bollinger_lower, realized_vol, volume_ratio, momentum, zscore),
+# the backtester evaluator needs to be wired to FeatureStore.compute_batch.
+FEATURE_POOL = ["close", "open", "high", "low", "volume", "returns", "turnover",
+                "rsi", "macd", "bollinger_upper", "bollinger_lower",
+                "realized_vol", "volume_ratio", "momentum", "zscore"]
 WINDOW_OPTIONS = [3, 5, 7, 10, 15, 20, 30, 40, 60, 90]
 
 
@@ -277,7 +283,9 @@ class AlphaGeneratorAgent:
         template_name: str = "",
     ) -> AlphaExpression:
         self._counter += 1
-        delay = Delay(random.choice([0, 1]))
+        # Deterministic delay: volatility-based signals need D1 to avoid same-day vol clustering
+        has_vol = "ts_std_dev" in expression or "ts_zscore" in expression
+        delay = Delay(1) if has_vol else Delay(0)
         tags = [category] if category else []
         if template_name:
             tags.append(f"template:{template_name}")

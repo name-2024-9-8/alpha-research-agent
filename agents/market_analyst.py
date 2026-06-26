@@ -42,13 +42,13 @@ class MarketAnalystAgent:
             regime=regime,
             vix_level=round(vix, 2),
             avg_turnover=kwargs.get("avg_turnover"),
-            liquidity_score=kwargs.get("liquidity_score", self._assess_liquidity(vix, **kwargs)),
+            liquidity_score=kwargs.get("liquidity_score", self._assess_liquidity(vix=vix)),
             trend_strength=round(trend, 4),
             vol_history_20d=round(vol_20d, 4),
             market_breadth=kwargs.get("market_breadth"),
             advance_decline_ratio=kwargs.get("advance_decline_ratio"),
             sector_momentum=kwargs.get("sector_momentum", {}),
-            detected_anomalies=self._detect_anomalies(vix, trend, vol_20d, **kwargs),
+            detected_anomalies=self._detect_anomalies(vix=vix, trend=trend, vol=vol_20d),
             computed_at=datetime.now(timezone.utc),
         )
 

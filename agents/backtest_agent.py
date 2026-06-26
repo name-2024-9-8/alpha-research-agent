@@ -74,6 +74,7 @@ class BacktestAgent(LegacyBacktestEngine):
             metrics.test_ic_ir = round(test_ic, 4) if test_ic is not None else None
 
         # Monte Carlo significance testing
+        mc = None
         if request.do_monte_carlo:
             mc = self._monte_carlo_test(df, factor_values, request.monte_carlo_simulations)
             metrics.mc_p_value = mc.get("p_value")
@@ -166,7 +167,17 @@ class BacktestAgent(LegacyBacktestEngine):
         valid = ~(np.isnan(fv) | np.isnan(fr))
         fv_clean = fv[valid]
         fr_clean = fr[valid]
-        observed_ic = float(np.corrcoef(fv_clean, fr_clean)[0, 1]) if len(fv_clean) > 10 else 0.0
+        if len(fv_clean) <= 10:
+            return {"observed_ic": 0.0, "mean_permuted_ic": 0.0, "std_permuted_ic": 0.0,
+                    "p_value": 1.0, "confidence": 0.0, "n_simulations": n_sims}
+        fv_std = np.std(fv_clean)
+        fr_std = np.std(fr_clean)
+        if fv_std < 1e-12 or fr_std < 1e-12:
+            return {"observed_ic": 0.0, "mean_permuted_ic": 0.0, "std_permuted_ic": 0.0,
+                    "p_value": 1.0, "confidence": 0.0, "n_simulations": n_sims}
+        observed_ic = float(np.corrcoef(fv_clean, fr_clean)[0, 1])
+        if np.isnan(observed_ic):
+            observed_ic = 0.0
 
         # Permutation test: shuffle returns and recompute IC
         rng = np.random.RandomState(42)
@@ -175,18 +186,25 @@ class BacktestAgent(LegacyBacktestEngine):
             shuffled = fr_clean.copy()
             rng.shuffle(shuffled)
             perm_ic = float(np.corrcoef(fv_clean, shuffled)[0, 1]) if len(shuffled) > 10 else 0.0
+            if np.isnan(perm_ic):
+                perm_ic = 0.0
             permuted_ics.append(perm_ic)
 
         permuted_ics = np.array(permuted_ics)
+        # Filter NaN from permutations
+        permuted_ics = permuted_ics[~np.isnan(permuted_ics)]
 
         # Two-tailed p-value
-        p_value = float(np.mean(np.abs(permuted_ics) >= abs(observed_ic)))
+        if len(permuted_ics) == 0:
+            p_value = 1.0
+        else:
+            p_value = float(np.mean(np.abs(permuted_ics) >= abs(observed_ic)))
         confidence = 1.0 - p_value
 
         return {
             "observed_ic": round(observed_ic, 6),
-            "mean_permuted_ic": round(float(np.mean(permuted_ics)), 6),
-            "std_permuted_ic": round(float(np.std(permuted_ics)), 6),
+            "mean_permuted_ic": round(float(np.mean(permuted_ics)) if len(permuted_ics) > 0 else 0.0, 6),
+            "std_permuted_ic": round(float(np.std(permuted_ics)) if len(permuted_ics) > 0 else 0.0, 6),
             "p_value": round(p_value, 6),
             "confidence": round(confidence, 4),
             "n_simulations": n_sims,

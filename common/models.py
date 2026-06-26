@@ -382,7 +382,7 @@ class CritiqueDimension(BaseModel):
 
 
 class CritiqueResult(BaseModel):
-    verdict: CritiqueVerdict = CritiqueVerdict.REVIEW
+    verdict: CritiqueVerdict = CritiqueVerdict.REVISE
     overall_score: float = 0.0
     dimensions: list[CritiqueDimension] = []
     summary: str = ""
@@ -679,6 +679,9 @@ class BacktestRequest(BaseModel):
     do_oos_test: bool = True
     do_monte_carlo: bool = False
     monte_carlo_simulations: int = 1000
+    data_source: str = "synthetic"  # synthetic | csv | parquet | akshare | tushare
+    symbols: Optional[list[str]] = None  # for akshare/tushare
+    file_path: Optional[str] = None  # for csv/parquet
 
 
 class BacktestResponse(BaseModel):
@@ -731,6 +734,9 @@ class PipelineRequest(BaseModel):
     do_critic: bool = True
     do_evolve: bool = False
     do_predict: bool = True
+    data_source: str = "synthetic"  # synthetic | csv | parquet | akshare | tushare
+    symbols: Optional[list[str]] = None
+    file_path: Optional[str] = None
 
 
 class PipelineResponse(BaseModel):

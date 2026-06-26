@@ -206,8 +206,12 @@ class AlphaGeneratorAgent(LegacyGenerator):
         if len(parts) == 1:
             return parts[0]
 
-        # Combine: first two with *, rest chained
-        result = f"{parts[0]} * {parts[1]}"
-        for p in parts[2:]:
-            result = f"({result} + {p})"
-        return result
+        # Avoid rank*rank (both in [0,1], product signal is too weak).
+        # Use subtraction for two rank-wrapped parts, addition for others.
+        if len(parts) == 2:
+            both_ranked = parts[0].startswith("rank(") and parts[1].startswith("rank(")
+            if both_ranked:
+                return f"{parts[0]} - {parts[1]}"
+            return f"({parts[0]} + {parts[1]}) / 2"
+        # 3+ operators: average all ranked, subtract unranked combos
+        return f"({parts[0]} + {parts[1]} + {' + '.join(parts[2:])}) / {len(parts)}"

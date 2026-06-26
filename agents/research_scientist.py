@@ -146,12 +146,12 @@ class ResearchScientistAgent:
         for hyp in RESEARCH_HYPOTHESES:
             score = self._score_hypothesis(hyp, regime, hypothesis_hint, rag_context)
             if score > 0:
-                scored.append((score, hyp))
+                scored.append((score, hyp.get("id", ""), hyp))
 
-        # Sort by score
-        scored.sort(reverse=True)
+        # Sort by score descending, tie-break by id for stability
+        scored.sort(key=lambda x: x[0], reverse=True)
 
-        for score, hyp in scored[:5]:
+        for score, _, hyp in scored[:5]:
             directions.append({
                 "hypothesis": hyp["hypothesis"],
                 "logic": hyp["logic"],
@@ -165,7 +165,7 @@ class ResearchScientistAgent:
             })
 
         logger.info(
-            "Research Scientist proposed {} directions for regime={}",
+            "Research Scientist proposed %d directions for regime=%s",
             len(directions), regime,
         )
         return directions
@@ -189,12 +189,13 @@ class ResearchScientistAgent:
             hint_lower = hint.lower()
             if hyp["category"] in hint_lower:
                 score += 20
-            if hyp["research_id"].split("_")[0] in hint_lower:
+            if hyp.get("research_id", hyp.get("id", "")).split("_")[0] in hint_lower:
                 score += 15
 
         # RAG hint
         if rag and rag.prompt_hint:
-            if hyp["research_id"] in rag.prompt_hint.lower():
+            rid = hyp.get("research_id", hyp.get("id", ""))
+            if rid and rid in rag.prompt_hint.lower():
                 score += 10
 
         # Base prior

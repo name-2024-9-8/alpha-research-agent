@@ -73,28 +73,27 @@ const AlphaDetail: React.FC<Props> = ({ alphaId, onBack }) => {
     if (!alpha) return;
     setBacktestLoading(true);
     try {
-      const result = await runBacktest({
-        alpha_id: alpha.id!,
+      const res = await runBacktest(alpha.id!, {
         expression: alpha.expression,
         start_date: "2020-01-01",
         end_date: "2024-12-31",
       });
-      setBacktest(result);
+      setBacktest(res.result);
 
       // Convert series to chart data
-      if (result.ic_series) {
+      if (res.result.ic_series) {
         setIcChartData(
-          result.ic_series.dates.map((d, i) => ({
+          res.result.ic_series.dates.map((d: string, i: number) => ({
             date: d,
-            ic: result.ic_series!.values[i],
+            ic: res.result.ic_series!.values[i],
           }))
         );
       }
-      if (result.returns_series) {
+      if (res.result.returns_series) {
         setReturnsChartData(
-          result.returns_series.dates.map((d, i) => ({
+          res.result.returns_series.dates.map((d: string, i: number) => ({
             date: d,
-            return: result.returns_series!.values[i],
+            return: res.result.returns_series!.values[i],
           }))
         );
       }

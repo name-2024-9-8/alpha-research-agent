@@ -43,6 +43,36 @@ class FeatureStore:
     FEATURES: dict[str, FeatureColumn] = {}
 
     @classmethod
+    def _ensure_registered(cls):
+        """Register built-in features if not already registered."""
+        if cls.FEATURES:
+            return
+        from datetime import datetime, timezone
+        # Price features
+        cls.register("returns", "price", "close.pct_change(1)", {"window": 1})
+        cls.register("log_returns", "price", "log(close_t1 / close_t0)", {"window": 1})
+        cls.register("log_return_1d", "price", "log(close / close.shift(1))", {"window": 1})
+        # Volume features
+        cls.register("volume_ratio", "volume", "volume / adv_volume", {"window": 20})
+        cls.register("adv_volume", "volume", "volume.rolling_mean(window)", {"window": 20})
+        cls.register("volume_change", "volume", "volume.diff(1)", {"window": 1})
+        # Volatility features
+        cls.register("realized_vol", "volatility", "returns.rolling_std(window)", {"window": 20})
+        cls.register("vol_ratio", "volatility", "short_vol / long_vol", {"short": 5, "long": 20})
+        cls.register("vol_zscore", "volatility", "(realized_vol - mean) / std", {"window": 60})
+        # Technical features
+        cls.register("rsi", "technical", "relative_strength_index", {"window": 14})
+        cls.register("macd", "technical", "ema_fast - ema_slow", {"fast": 12, "slow": 26, "signal": 9})
+        cls.register("bollinger_upper", "technical", "ma + mult * std", {"window": 20, "mult": 2.0})
+        cls.register("bollinger_lower", "technical", "ma - mult * std", {"window": 20, "mult": 2.0})
+        # Cross-sectional features
+        cls.register("rank", "cross_sectional", "cross_sectional_rank", {"window": None})
+        cls.register("zscore", "cross_sectional", "(value - mean) / std", {"window": 20})
+        cls.register("percentile", "cross_sectional", "rank / max_rank * 100", {"window": None})
+        # Momentum
+        cls.register("momentum", "price", "close / close.shift(window) - 1", {"window": 20})
+
+    @classmethod
     def register(cls, name: str, category: str, formula: str, params: dict = None):
         cls.FEATURES[name] = FeatureColumn(name, category, formula, params or {})
 
@@ -55,6 +85,7 @@ class FeatureStore:
         date_col: str = "date",
     ) -> pl.DataFrame:
         """Compute a batch of features on OHLCV data."""
+        cls._ensure_registered()
         result = df.clone()
 
         for fname in feature_names:

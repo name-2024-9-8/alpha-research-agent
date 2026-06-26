@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import {
-  Layout, Menu, ConfigProvider, theme, Button, Space, Badge, Typography,
+  Layout, Menu, ConfigProvider, theme, Button, Space, Typography,
+  Badge,
 } from "antd";
 import {
   DashboardOutlined,
@@ -24,7 +25,7 @@ import AlphaDetail from "./pages/AlphaDetail";
 import Evolution from "./pages/Evolution";
 import Portfolio from "./pages/Portfolio";
 import KnowledgeSearch from "./pages/KnowledgeSearch";
-import { checkHealth } from "./services/api";
+import { checkHealth, runPipeline } from "./services/api";
 
 const { Header, Sider, Content } = Layout;
 
@@ -66,6 +67,19 @@ const App: React.FC = () => {
   const [current, setCurrent] = useState<PageKey>("dashboard");
   const [selectedAlphaId, setSelectedAlphaId] = useState<string | undefined>();
   const [healthStatus, setHealthStatus] = useState<"ok" | "error" | "checking">("checking");
+
+  // Hash-based routing for quick-action buttons
+  useEffect(() => {
+    const onHashChange = () => {
+      const hash = window.location.hash.replace("#/", "") as PageKey;
+      if (menuItems.some((m) => m.key === hash)) {
+        setCurrent(hash);
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    onHashChange(); // handle initial hash
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   useEffect(() => {
     checkHealth().then(() => setHealthStatus("ok")).catch(() => setHealthStatus("error"));
@@ -211,14 +225,17 @@ const App: React.FC = () => {
 
 const HealthCheck: React.FC<{ status: string }> = ({ status }) => {
   const [data, setData] = useState<any>(null);
+  const [error, setError] = useState<string>("");
   useEffect(() => {
-    checkHealth().then(setData).catch(() => {});
+    checkHealth()
+      .then(setData)
+      .catch((e) => setError(e.message || "后端服务不可达"));
   }, []);
   return (
     <div style={{ textAlign: "center", padding: "40px 0" }}>
       <h2>后端服务状态</h2>
       {status === "ok" && data && <pre style={{ background: "#020617", padding: 16, borderRadius: 4, textAlign: "left", color: "#22c55e" }}>{JSON.stringify(data, null, 2)}</pre>}
-      {status === "error" && <p style={{ color: "#ef4444" }}>后端服务不可达</p>}
+      {status === "error" && <p style={{ color: "#ef4444" }}>后端服务不可达: {error || "请确保后端已在 8888 端口启动"}</p>}
     </div>
   );
 };
@@ -229,14 +246,18 @@ const PipelinePage: React.FC = () => {
   const handleRun = async () => {
     setRunning(true);
     try {
-      const res = await fetch("http://localhost:8888/api/pipeline/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hypothesis: "Volume anomaly predicts short-term reversal", max_count: 10, do_critic: true, do_evolve: false }),
+      const res = await runPipeline({
+        hypothesis: "Volume anomaly predicts short-term reversal",
+        region: "USA",
+        universe: "USA_3000",
+        max_count: 10,
+        min_ic_ir_threshold: 0.03,
+        do_critic: true,
+        do_evolve: false,
+        do_predict: true,
       });
-      const data = await res.json();
-      setResult(data);
-    } catch (e) {
+      setResult(res);
+    } catch (e: any) {
       console.error(e);
     }
     setRunning(false);
@@ -251,12 +272,27 @@ const PipelinePage: React.FC = () => {
   );
 };
 
-const VersionsPage: React.FC = () => (
-  <div style={{ textAlign: "center", padding: 40, color: "#94a3b8" }}>
-    <BranchesOutlined style={{ fontSize: 48, marginBottom: 16 }} />
-    <p>Alpha Version Control — Track and manage alpha expression history</p>
-  </div>
-);
+const VersionsPage: React.FC = () => {
+  const [versions, setVersions] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    import("./services/api")
+      .then((api) => api.listAllVersions().then((r) => r.versions).finally(() => setLoading(false)))
+      .catch(() => setLoading(false));
+  }, []);
+  return (
+    <Space direction="vertical" style={{ width: "100%" }}>
+      <Button type="primary" icon={<BranchesOutlined />} loading={loading} onClick={() => window.location.reload()}>
+        刷新版本列表
+      </Button>
+      {versions.length === 0 ? (
+        <p style={{ color: "#94a3b8", textAlign: "center", padding: 40 }}>暂无版本记录</p>
+      ) : (
+        <pre style={{ background: "#020617", padding: 16, borderRadius: 4, textAlign: "left" }}>{JSON.stringify(versions, null, 2)}</pre>
+      )}
+    </Space>
+  );
+};
 
 const DoctorPage: React.FC = () => (
   <div style={{ textAlign: "center", padding: 40, color: "#94a3b8" }}>

@@ -69,12 +69,13 @@ class AlphaScorer:
         """Sigmoid mapping of IC_IR to 0-100. IC_IR=0.05 -> ~70, 0.07 -> ~90."""
         ic_ir = abs(m.get("ic_ir", 0) or 0)
         x = ic_ir * 1000
-        return min(100, max(0, 100 / (1 + np.exp(-0.1 * (x - 40)))))
+        return min(100, max(0, 100 / (1 + np.exp(-0.1 * (x - 50)))))
 
     def _score_sharpe(self, m: dict) -> float:
-        """Linear mapping: Sharpe 0 -> 0, 3.0 -> 100."""
+        """Sigmoid mapping: Sharpe 0 -> 0, 2.0 -> ~90, 3.0+ -> 100."""
         sharpe = m.get("sharpe", 0) or 0
-        return min(100, max(0, (sharpe / 3.0) * 100))
+        x = sharpe * 1000
+        return min(100, max(0, 100 / (1 + np.exp(-0.15 * (x - 200)))))
 
     def _score_correlation(self, correlations: dict) -> float:
         """Lower avg correlation = higher score."""

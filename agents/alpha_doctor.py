@@ -129,7 +129,7 @@ class AlphaDoctorAgent:
         turnover = m.turnover
 
         if turnover > 0.5:
-            cost_impact = turnover * (m.commission or 0.001 + m.slippage or 0.001) * 2
+            cost_impact = turnover * ((m.commission or 0.001) + (m.slippage or 0.001)) * 2
             findings.append(f"Very high turnover ({turnover:.1%}): estimated cost impact {cost_impact:.1%}")
             rx.extend(["add_decay_wrapper", "increase_window", "use_quantile_neutralization"])
         elif turnover > 0.3:
@@ -176,65 +176,94 @@ class AlphaDoctorAgent:
     def _apply_rx(self, expression: str, rx: str) -> str:
         """Apply a prescription to modify the expression."""
         if rx == "increase_window":
-            # Double all numeric parameters (windows)
-            def double_window(m):
-                num = int(m.group())
-                if 3 <= num <= 120:
-                    return str(min(num * 2, 252))
-                return m.group()
-            return re.sub(r'\b\d+\b', double_window, expression)
+            # Double window sizes inside ts_* function calls, but only numeric args that look like windows
+            def double_ts_window(m):
+                full = m.group()
+                # Match ts_name(args..., N) where N is a window-like number (3-252)
+                # Find the last numeric arg that looks like a window
+                inner = full
+                # Split by comma to find the last arg
+                comma_idx = inner.rfind(',')
+                if comma_idx > 0:
+                    last_arg = inner[comma_idx + 1:].strip()
+                    # Only double if last arg is a pure number (window param)
+                    if re.match(r'^\d+$', last_arg):
+                        num = int(last_arg)
+                        if 3 <= num <= 120:
+                            return inner[:comma_idx + 1] + str(min(num * 2, 252))
+                return full
+            # Replace all ts_* calls to avoid only modifying the first one
+            return re.sub(r'ts_\w+\([^)]+\)', double_ts_window, expression)
 
         elif rx == "add_decay_wrapper":
             # Wrap innermost expression in ts_decay_linear
             inner = self._extract_innermost(expression)
             if inner:
-                return f"ts_decay_linear({inner}, 5)"
+                return f"ts_decay_linear({inner}, 10)"
 
         elif rx == "add_rank_normalization":
             if not expression.startswith("rank("):
                 return f"rank({expression})"
 
         elif rx == "reduce_operator_count":
-            # Remove the last operator
-            ops = re.findall(r'(ts_\w+|group_\w+)', expression)
-            if len(ops) > 2:
-                # Simple: just return the core feature
-                return re.sub(r'(ts_\w+|group_\w+)\([^)]+\)', 'close', expression, count=1)
+            # Remove the last ts_* operator, replacing it with the feature
+            ops = re.findall(r'(ts_\w+|group_\w+)\([^)]+\)', expression)
+            if len(ops) > 1:
+                return expression.replace(ops[-1], 'close', 1)
 
         elif rx == "use_shorter_window":
-            def halve_window(m):
-                num = int(m.group())
-                if num > 5:
-                    return str(max(num // 2, 3))
-                return m.group()
-            return re.sub(r'\b\d+\b', halve_window, expression)
+            def halve_ts_window(m):
+                full = m.group()
+                comma_idx = full.rfind(',')
+                if comma_idx > 0:
+                    try:
+                        num = int(full[comma_idx + 1:].strip())
+                        if num > 5:
+                            return full[:comma_idx + 1] + str(max(num // 2, 3))
+                    except ValueError:
+                        pass
+                return full
+            return re.sub(r'ts_\w+\([^)]+\)', halve_ts_window, expression, count=1)
 
         elif rx == "switch_to_reversal_pattern":
-            # Prepend -1 * to invert the signal
+            # Invert momentum by finding the primary signal term and negating it
+            # Look for ts_delta or ts_mean with close/feature as primary signal
+            new_expr = expression
+            # Try: rank(ts_delta(close, N)) -> rank(-1 * ts_delta(close, N))
+            m = re.search(r'(rank\()((ts_delta|ts_mean|ts_sum)\([^)]+\))', new_expr)
+            if m:
+                new_expr = new_expr[:m.start(2)] + "-1 * " + new_expr[m.start(2):]
+                return new_expr
+            # Fallback: prepend -1 * to entire expression
             if not expression.startswith("-1") and not expression.startswith("-("):
                 return f"-1 * ({expression})"
+            return expression
 
         elif rx == "use_quantile_neutralization":
-            # Add quantile-based normalization
+            # Add cross-sectional rank
             return f"group_rank({expression})"
 
         elif rx == "simplify_expression":
-            # Return just rank of core feature
-            return "rank(close)"
+            # Remove the outermost ts_* wrapper, keep inner
+            outer = re.match(r'(ts_\w+)\(([^(),]+),\s*\d+\)', expression)
+            if outer:
+                return outer.group(2)
+            return expression
 
         elif rx == "reduce_complexity":
             return self._apply_rx(expression, "reduce_operator_count")
 
         elif rx == "volatility_scale":
-            inner = self._extract_innermost(expression)
-            if inner:
-                return f"{inner} / ts_std_dev({inner}, 20)"
+            return f"{expression} / ts_std_dev(close, 20)"
 
         elif rx == "combine_orthogonal_factor":
             return f"({expression} + rank(ts_delta(volume, 5))) / 2"
 
         elif rx == "add_regime_filter":
-            return f"where(ts_std_dev(close, 20) > ts_mean(ts_std_dev(close, 20), 60), {expression}, 0)"
+            # Use ts_zscore to filter extreme volatility regimes
+            vol_zscore = f"ts_zscore(ts_std_dev(close, 5), 60)"
+            # Only suppress when |zscore| is large (extreme regimes), keep signal in normal regimes
+            return f"({expression}) * (1.0 / (1.0 + abs({vol_zscore}) / 5.0))"
 
         elif rx == "add_volatility_targeting":
             vol = "ts_std_dev(close, 20)"

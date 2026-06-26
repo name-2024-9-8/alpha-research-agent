@@ -60,6 +60,9 @@ class AgentOrchestrator:
         do_critic: bool = True,
         do_evolve: bool = False,
         do_predict: bool = True,
+        data_source: str = "synthetic",
+        symbols: Optional[list[str]] = None,
+        file_path: Optional[str] = None,
         **kwargs,
     ) -> dict:
         """Execute the full research pipeline with stage tracking."""
@@ -97,6 +100,7 @@ class AgentOrchestrator:
             ))
             results["market_state"] = market_state.model_dump()
             logger.info("[Pipeline] Market analysis complete: regime={}", market_state.regime.value)
+            await self._stage_done(stages, 0)
 
             # Stage 2: Alpha Generation
             await self._stage(stages, 1, "generating")
@@ -118,13 +122,15 @@ class AgentOrchestrator:
             ))
             results["alphas"] = [a.model_dump() for a in alphas]
             logger.info("[Pipeline] Generated {} alpha candidates", len(alphas))
+            await self._stage_done(stages, 1)
 
             # Stage 3: Backtesting
             await self._stage(stages, 2, "backtesting")
-            backtest_results = await self._backtest_alphas(alphas, **kwargs)
+            backtest_results = await self._backtest_alphas(alphas, data_source=data_source, symbols=symbols, file_path=file_path, **kwargs)
             self._pipeline_run.alphas_backtested = len(backtest_results)
             results["backtests"] = {k: v.model_dump() for k, v in backtest_results.items()}
             logger.info("[Pipeline] Backtested {} alphas", len(backtest_results))
+            await self._stage_done(stages, 2)
 
             # Stage 4: Critique (if enabled)
             if do_critic:
@@ -138,7 +144,9 @@ class AgentOrchestrator:
                     if critiques.get(a.id, CritiqueResult(verdict="approve")).verdict.value != "reject"
                 ]
                 alphas = approved
+                self._pipeline_run.alphas_approved = len(alphas)
                 logger.info("[Pipeline] Critique complete: {} approved out of {}", len(alphas), len(backtest_results))
+                await self._stage_done(stages, 3)
 
             # Stage 5: ML Prediction (if enabled)
             if do_predict:
@@ -146,6 +154,7 @@ class AgentOrchestrator:
                 predictions = await self._predict_alpha_quality(alphas, backtest_results)
                 results["predictions"] = predictions
                 logger.info("[Pipeline] ML predictions complete")
+                await self._stage_done(stages, 5)
 
             # Stage 6: Scoring
             await self._stage(stages, 4, "scoring")
@@ -153,6 +162,7 @@ class AgentOrchestrator:
             self._pipeline_run.alphas_scored = len(scores)
             results["scores"] = [s.model_dump() for s in scores]
             logger.info("[Pipeline] Scored {} alphas", len(scores))
+            await self._stage_done(stages, 4)
 
             # Stage 7: Evolution (if enabled)
             if do_evolve:
@@ -160,6 +170,7 @@ class AgentOrchestrator:
                 evolved = await self._evolve_top_alphas(alphas, backtest_results, scores)
                 results["evolved"] = evolved
                 logger.info("[Pipeline] Evolution complete")
+                await self._stage_done(stages, 6)
 
             # Stage 8: Portfolio Optimization
             await self._stage(stages, 7, "optimizing")
@@ -168,6 +179,7 @@ class AgentOrchestrator:
                 portfolio = await self._optimize_portfolio(top_ids, backtest_results)
                 results["portfolio"] = portfolio
                 logger.info("[Pipeline] Portfolio optimization complete")
+            await self._stage_done(stages, 7)
 
             # Mark complete
             self._pipeline_run.status = PipelineStatus.COMPLETE
@@ -175,7 +187,7 @@ class AgentOrchestrator:
             self._pipeline_run.best_alpha_id = alphas[0].id if alphas else None
 
         except Exception as e:
-            logger.exception("[Pipeline] Failed: {}", e)
+            logger.exception("[Pipeline] Failed: %s", e)
             self._pipeline_run.status = PipelineStatus.FAILED
             self._pipeline_run.notes = str(e)
             results["error"] = str(e)
@@ -213,7 +225,6 @@ class AgentOrchestrator:
             directions = rs.propose(
                 market_state=market_state,
                 hypothesis_hint=kwargs["hypothesis"],
-                regime=kwargs.get("market_regime", "sideways"),
             )
 
         alphas = gen.generate(
@@ -225,9 +236,16 @@ class AgentOrchestrator:
             market_state=kwargs.get("market_state"),
             research_directions=directions,
         )
+        # Assign IDs so downstream stages can track each alpha
+        for a in alphas:
+            if not a.id:
+                a.id = uuid.uuid4().hex[:8]
         return alphas
 
-    async def _backtest_alphas(self, alphas: list[AlphaExpression], **kwargs) -> dict[str, BacktestResult]:
+    async def _backtest_alphas(
+        self, alphas: list[AlphaExpression], data_source: str = "synthetic",
+        symbols: Optional[list[str]] = None, file_path: Optional[str] = None, **kwargs
+    ) -> dict[str, BacktestResult]:
         """Delegate to Backtest Agent."""
         from agents.backtest_agent import BacktestAgent
         from common.models import BacktestRequest
@@ -235,17 +253,21 @@ class AgentOrchestrator:
         bt_agent = BacktestAgent()
         results = {}
         for a in alphas:
+            aid = a.id or uuid.uuid4().hex[:8]
             req = BacktestRequest(
-                alpha_id=a.id or "",
+                alpha_id=aid,
                 expression=a.expression,
-                start_date="2015-01-01",
+                start_date="2020-01-01",
                 end_date="2024-12-31",
                 do_walk_forward=True,
                 do_oos_test=True,
                 do_monte_carlo=False,
+                data_source=data_source,
+                symbols=symbols,
+                file_path=file_path,
             )
             resp = bt_agent.run(req)
-            results[a.id or ""] = resp.result
+            results[aid] = resp.result
         return results
 
     async def _critique_alphas(self, alphas: list[AlphaExpression], backtests: dict) -> dict[str, CritiqueResult]:
@@ -255,14 +277,20 @@ class AgentOrchestrator:
         critic = CriticAgent()
         results = {}
         for a in alphas:
-            bt = backtests.get(a.id)
+            aid = a.id or uuid.uuid4().hex[:8]
+            bt = backtests.get(aid)
             if bt:
                 metrics_dict = bt.metrics.model_dump() if hasattr(bt, 'metrics') else bt
+                train_metrics = None
+                test_metrics = None
+                if isinstance(metrics_dict, dict):
+                    train_metrics = {"ic_ir": metrics_dict.get("train_ic_ir")}
                 result = critic.review(
                     expression=a.expression,
                     metrics=metrics_dict,
+                    train_metrics=train_metrics,
                 )
-                results[a.id or ""] = result
+                results[aid] = result
         return results
 
     async def _score_alphas(self, alphas: list[AlphaExpression], backtests: dict) -> list[AlphaQualityScore]:
@@ -271,11 +299,21 @@ class AgentOrchestrator:
         scorer = AlphaScorer()
         scores = []
         for a in alphas:
-            bt = backtests.get(a.id)
+            # Use existing ID — never generate a new one here, or backtest lookup will fail
+            aid = a.id
+            if not aid:
+                continue  # Should not happen; IDs assigned in _generate_alphas
+            bt = backtests.get(aid)
             if bt:
-                metrics_dict = bt.metrics.model_dump()
+                full_metrics = bt.metrics.model_dump() if hasattr(bt, 'metrics') else bt
+                # ScoreRequest expects dict[str, float]; filter out list/dict/None
+                if isinstance(full_metrics, dict):
+                    flat_metrics = {k: v for k, v in full_metrics.items()
+                                    if isinstance(v, (int, float))}
+                else:
+                    flat_metrics = {}
                 from common.models import ScoreRequest
-                req = ScoreRequest(alpha_id=a.id or "", expression=a.expression, backtest_metrics=metrics_dict)
+                req = ScoreRequest(alpha_id=aid, expression=a.expression, backtest_metrics=flat_metrics)
                 resp = scorer.score(req)
                 scores.append(resp.score)
         return scores
@@ -315,6 +353,10 @@ class AgentOrchestrator:
         if not stage.started_at:
             stage.started_at = datetime.now(timezone.utc)
         await asyncio.sleep(0)  # Yield to event loop
+
+    async def _stage_done(self, stages: list[PipelineStage], index: int):
+        """Mark a pipeline stage as completed (called after actual work)."""
+        stage = stages[index]
         stage.completed_at = datetime.now(timezone.utc)
         if stage.started_at:
             stage.duration_seconds = (stage.completed_at - stage.started_at).total_seconds()

@@ -77,11 +77,11 @@ class CriticAgent:
     def _check_overfitting(
         self, metrics: dict, train_metrics: Optional[dict]
     ) -> CritiqueDimension:
-        train_ic = train_metrics.get("ic_ir") if train_metrics else None
-        test_ic = metrics.get("test_ic_ir") if train_metrics else None
+        train_ic_ir = train_metrics.get("ic_ir") if train_metrics else None
+        test_ic_ir = metrics.get("test_ic_ir") if train_metrics else None
 
-        if train_ic is not None and test_ic is not None:
-            gap = abs(train_ic - test_ic) / (abs(train_ic) + 1e-10)
+        if train_ic_ir is not None and test_ic_ir is not None:
+            gap = abs(train_ic_ir - test_ic_ir) / (abs(train_ic_ir) + 1e-10)
             if gap > 0.5:
                 return CritiqueDimension(
                     dimension="overfitting",
@@ -139,16 +139,19 @@ class CriticAgent:
         )
 
     def _check_industry_bias(self, metrics: dict) -> CritiqueDimension:
-        # Heuristic: high turnover + low IC suggests industry concentration
-        turnover = metrics.get("turnover", 0)
+        """Industry bias check — heuristic proxy: very high IC with very low turnover
+        often indicates the alpha captures a single-sector move rather than a cross-sectional signal."""
         ic_ir = abs(metrics.get("ic_ir", 0))
+        turnover = metrics.get("turnover", 0)
+        ic_mean = abs(metrics.get("ic_mean", 0))
 
-        if turnover > 0.4 and ic_ir < 0.03:
+        # If IC is solid but turnover is near-zero, the signal may only work in a handful of stocks
+        if ic_ir > 0.08 and turnover < 0.05:
             return CritiqueDimension(
                 dimension="industry_bias",
                 score=40.0,
                 verdict="warning",
-                detail="High turnover with low IC may indicate industry concentration",
+                detail="High IC IR with near-zero turnover may indicate concentration in few stocks/sectors",
             )
         return CritiqueDimension(
             dimension="industry_bias",
@@ -167,9 +170,10 @@ class CriticAgent:
             issues.append("Look-ahead: forward-adjusted price detected")
 
         # Check for volume/price on same day used as forward return proxy
-        if "volume" in expression.lower() and "close" in expression.lower():
-            # This is generally safe but check for suspicious patterns
-            pass
+        # Generally safe in daily data (volume is known at close), but check for
+        # patterns where volume delta uses same-day shift
+        if re.search(r'ts_delta\(volume.*shift\(-', expression, re.I):
+            issues.append("Volume delta with negative shift may leak future info")
 
         # Check for extremely deep nesting (potential overfitting to noise)
         depth = expression.count("((")
