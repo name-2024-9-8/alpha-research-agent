@@ -25,7 +25,10 @@ import AlphaDetail from "./pages/AlphaDetail";
 import Evolution from "./pages/Evolution";
 import Portfolio from "./pages/Portfolio";
 import KnowledgeSearch from "./pages/KnowledgeSearch";
-import { checkHealth, runPipeline } from "./services/api";
+import PipelinePage from "./pages/PipelinePage";
+import DoctorPage from "./pages/DoctorPage";
+import VersionsPage from "./pages/VersionsPage";
+import { checkHealth } from "./services/api";
 
 const { Header, Sider, Content } = Layout;
 
@@ -221,7 +224,7 @@ const App: React.FC = () => {
   );
 };
 
-// ── Inline Pages ──────────────────────────────────────────────────
+// ── Inline Components ──────────────────────────────────────────────────
 
 const HealthCheck: React.FC<{ status: string }> = ({ status }) => {
   const [data, setData] = useState<any>(null);
@@ -239,66 +242,5 @@ const HealthCheck: React.FC<{ status: string }> = ({ status }) => {
     </div>
   );
 };
-
-const PipelinePage: React.FC = () => {
-  const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<any>(null);
-  const handleRun = async () => {
-    setRunning(true);
-    try {
-      const res = await runPipeline({
-        hypothesis: "Volume anomaly predicts short-term reversal",
-        region: "USA",
-        universe: "USA_3000",
-        max_count: 10,
-        min_ic_ir_threshold: 0.03,
-        do_critic: true,
-        do_evolve: false,
-        do_predict: true,
-      });
-      setResult(res);
-    } catch (e: any) {
-      console.error(e);
-    }
-    setRunning(false);
-  };
-  return (
-    <Space direction="vertical" style={{ width: "100%" }}>
-      <Button type="primary" size="large" loading={running} onClick={handleRun}>
-        Run Full Research Pipeline
-      </Button>
-      {result && <pre style={{ background: "#020617", padding: 16, borderRadius: 4, textAlign: "left", maxWidth: "100%", overflow: "auto" }}>{JSON.stringify(result, null, 2)}</pre>}
-    </Space>
-  );
-};
-
-const VersionsPage: React.FC = () => {
-  const [versions, setVersions] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    import("./services/api")
-      .then((api) => api.listAllVersions().then((r) => r.versions).finally(() => setLoading(false)))
-      .catch(() => setLoading(false));
-  }, []);
-  return (
-    <Space direction="vertical" style={{ width: "100%" }}>
-      <Button type="primary" icon={<BranchesOutlined />} loading={loading} onClick={() => window.location.reload()}>
-        刷新版本列表
-      </Button>
-      {versions.length === 0 ? (
-        <p style={{ color: "#94a3b8", textAlign: "center", padding: 40 }}>暂无版本记录</p>
-      ) : (
-        <pre style={{ background: "#020617", padding: 16, borderRadius: 4, textAlign: "left" }}>{JSON.stringify(versions, null, 2)}</pre>
-      )}
-    </Space>
-  );
-};
-
-const DoctorPage: React.FC = () => (
-  <div style={{ textAlign: "center", padding: 40, color: "#94a3b8" }}>
-    <BugOutlined style={{ fontSize: 48, marginBottom: 16 }} />
-    <p>Alpha Doctor — Deep diagnosis and prescription for underperforming alphas</p>
-  </div>
-);
 
 export default App;

@@ -106,7 +106,13 @@ class RLPPOAgent:
         }
 
     def _init_weights(self) -> dict:
-        """Initialize neural network weights."""
+        """Initialize neural network weights.
+
+        State vector layout (fixed 20-dim):
+          [regime(1), port_sharpe(1), port_icir(1), port_dd(1),
+           vol_regime(1), trend(1), n_alpha_sharpes(max10), n_alpha_icir(max2), n_alpha_turn(max4)]
+        We pad/truncate alpha features to hit exactly 20 dims.
+        """
         rng = np.random.RandomState(42)
         return {
             "W1": rng.randn(20, 30) * 0.1,
@@ -174,8 +180,8 @@ class RLPPOAgent:
         new_weights = np.clip(new_weights, 0, max_w)
         new_weights /= new_weights.sum()
 
-        # Compute reward
-        reward = self._compute_reward(state, new_weights, alpha_metrics, step)
+        # Compute reward (pass both old and new weights for turnover penalty)
+        reward = self._compute_reward(state, current_weights, new_weights, alpha_metrics, step)
 
         # Check done
         done = step >= self.episode_length - 1
@@ -191,7 +197,7 @@ class RLPPOAgent:
             "ic_ir": port_ic_ir,
         }
 
-    def _compute_reward(self, state: RLState, weights: np.ndarray, alpha_metrics: list[dict], step: int) -> float:
+    def _compute_reward(self, state: RLState, prev_weights: np.ndarray, weights: np.ndarray, alpha_metrics: list[dict], step: int) -> float:
         """Reward: Sharpe improvement - turnover penalty - drawdown penalty."""
         sharpes = [m.get("sharpe", 0) for m in alpha_metrics[:self.n_alphas]]
         ic_irs = [m.get("ic_ir", 0) for m in alpha_metrics[:self.n_alphas]]
@@ -202,9 +208,8 @@ class RLPPOAgent:
         # Base reward: portfolio Sharpe
         reward = port_sharpe * 0.5 + port_ic_ir * 50.0
 
-        # Turnover penalty
+        # Turnover penalty: compare current weights to previous step weights
         if step > 0:
-            prev_weights = np.array(list(weights) if hasattr(weights, '__iter__') else [weights])
             turnover_penalty = np.sum(np.abs(weights - prev_weights)) * 0.1
             reward -= turnover_penalty
 
@@ -216,22 +221,41 @@ class RLPPOAgent:
 
     @staticmethod
     def _state_to_vector(state: RLState) -> np.ndarray:
-        """Convert state to numerical vector."""
-        vec = [
-            {"bull": 1, "bear": 2, "sideways": 3, "high_vol": 4, "transition": 5}.get(
-                state.market_regime, 3
-            ),
+        """Convert state to numerical vector (fixed 20-dim).
+
+        Layout:
+          0:   regime (float)
+          1:   portfolio_sharpe
+          2:   portfolio_ic_ir
+          3:   portfolio_drawdown
+          4:   vol_regime
+          5:   trend_signal
+          6:   alpha_sharpes (up to 10, padded with 0)
+          16:  alpha_ic_irs (up to 2, padded with 0)
+          18:  alpha_turnovers (up to 2, padded with 0)
+        """
+        regime_map = {"bull": 1.0, "bear": 2.0, "sideways": 3.0, "high_vol": 4.0, "transition": 5.0}
+        vec: list[float] = [
+            regime_map.get(state.market_regime, 3.0),
             state.portfolio_sharpe,
             state.portfolio_ic_ir,
             state.portfolio_drawdown,
             state.vol_regime,
             state.trend_signal,
         ]
-        # Pad alpha features
-        for s in state.alpha_sharpes[:10]:
-            vec.append(s)
-        for ic in state.alpha_ic_irs[:10]:
-            vec.append(ic)
-        for t in state.alpha_turnovers[:10]:
-            vec.append(t)
+
+        # Alpha features — pad/truncate to fixed sizes
+        sharpes = state.alpha_sharpes[:10]
+        ic_irs = state.alpha_ic_irs[:2]
+        turnovers = state.alpha_turnovers[:2]
+
+        vec.extend(sharpes)
+        vec.extend(ic_irs)
+        vec.extend(turnovers)
+
+        # Pad to exactly 20 dims
+        while len(vec) < 20:
+            vec.append(0.0)
+        vec = vec[:20]
+
         return np.array(vec, dtype=np.float32)

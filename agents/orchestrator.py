@@ -63,6 +63,10 @@ class AgentOrchestrator:
         data_source: str = "synthetic",
         symbols: Optional[list[str]] = None,
         file_path: Optional[str] = None,
+        backtest_mode: str = "local",  # "local" | "wqb" | "hybrid"
+        wqb_universe: str = "USA_3000",
+        wqb_delay: int = 0,
+        wqb_neutralization: str = "Global",
         **kwargs,
     ) -> dict:
         """Execute the full research pipeline with stage tracking."""
@@ -126,7 +130,11 @@ class AgentOrchestrator:
 
             # Stage 3: Backtesting
             await self._stage(stages, 2, "backtesting")
-            backtest_results = await self._backtest_alphas(alphas, data_source=data_source, symbols=symbols, file_path=file_path, **kwargs)
+            backtest_results = await self._backtest_alphas(
+                alphas, data_source=data_source, symbols=symbols, file_path=file_path,
+                backtest_mode=backtest_mode, wqb_universe=wqb_universe,
+                wqb_delay=wqb_delay, wqb_neutralization=wqb_neutralization,
+            )
             self._pipeline_run.alphas_backtested = len(backtest_results)
             results["backtests"] = {k: v.model_dump() for k, v in backtest_results.items()}
             logger.info("[Pipeline] Backtested {} alphas", len(backtest_results))
@@ -162,6 +170,10 @@ class AgentOrchestrator:
             self._pipeline_run.alphas_scored = len(scores)
             results["scores"] = [s.model_dump() for s in scores]
             logger.info("[Pipeline] Scored {} alphas", len(scores))
+
+            # Record successes/failures in knowledge base
+            self._record_alpha_memories(alphas, backtest_results)
+
             await self._stage_done(stages, 4)
 
             # Stage 7: Evolution (if enabled)
@@ -186,6 +198,9 @@ class AgentOrchestrator:
             self._pipeline_run.completed_at = datetime.now(timezone.utc)
             self._pipeline_run.best_alpha_id = alphas[0].id if alphas else None
 
+            # Persist knowledge base after pipeline completion
+            self._persist_kb()
+
         except Exception as e:
             logger.exception("[Pipeline] Failed: %s", e)
             self._pipeline_run.status = PipelineStatus.FAILED
@@ -200,14 +215,12 @@ class AgentOrchestrator:
 
     async def _analyze_market(self, region: str, **kwargs) -> MarketState:
         """Delegate to Market Analyst Agent."""
-        # In production: call market_analyst.analyze(region)
-        return MarketState(
-            regime=MarketRegime.SIDEWAYS,
-            vix_level=kwargs.get("vix"),
-            avg_turnover=kwargs.get("avg_turnover"),
-            liquidity_score=0.7,
-            trend_strength=0.3,
-        )
+        from agents.market_analyst import MarketAnalystAgent
+
+        analyst = MarketAnalystAgent()
+        # Extract OHLCV data from kwargs if available
+        df = kwargs.get("ohlcv_data") or kwargs.get("data")
+        return analyst.analyze(df=df, region=region, **kwargs)
 
     async def _generate_alphas(self, **kwargs) -> list[AlphaExpression]:
         """Delegate to Research Scientist + Alpha Generator Agents."""
@@ -244,31 +257,181 @@ class AgentOrchestrator:
 
     async def _backtest_alphas(
         self, alphas: list[AlphaExpression], data_source: str = "synthetic",
-        symbols: Optional[list[str]] = None, file_path: Optional[str] = None, **kwargs
+        symbols: Optional[list[str]] = None, file_path: Optional[str] = None,
+        backtest_mode: str = "local",  # "local" | "wqb" | "hybrid"
+        wqb_universe: str = "USA_3000",
+        wqb_delay: int = 0,
+        wqb_neutralization: str = "Global",
+        **kwargs,
     ) -> dict[str, BacktestResult]:
-        """Delegate to Backtest Agent."""
+        """Delegate to Backtest Agent. Supports local, WQB, and hybrid modes."""
         from agents.backtest_agent import BacktestAgent
-        from common.models import BacktestRequest
 
         bt_agent = BacktestAgent()
         results = {}
-        for a in alphas:
-            aid = a.id or uuid.uuid4().hex[:8]
-            req = BacktestRequest(
-                alpha_id=aid,
-                expression=a.expression,
-                start_date="2020-01-01",
-                end_date="2024-12-31",
-                do_walk_forward=True,
-                do_oos_test=True,
-                do_monte_carlo=False,
-                data_source=data_source,
-                symbols=symbols,
-                file_path=file_path,
-            )
-            resp = bt_agent.run(req)
-            results[aid] = resp.result
+
+        if backtest_mode == "local":
+            # Fast local backtest on OHLCV data
+            for a in alphas:
+                aid = a.id or uuid.uuid4().hex[:8]
+                req = BacktestRequest(
+                    alpha_id=aid,
+                    expression=a.expression,
+                    start_date="2020-01-01",
+                    end_date="2024-12-31",
+                    do_walk_forward=True,
+                    do_oos_test=True,
+                    do_monte_carlo=False,
+                    data_source=data_source,
+                    symbols=symbols,
+                    file_path=file_path,
+                )
+                resp = bt_agent.run(req)
+                results[aid] = resp.result
+
+        elif backtest_mode == "wqb":
+            # Submit all to WQB, wait for results
+            for a in alphas:
+                aid = a.id or uuid.uuid4().hex[:8]
+                req = BacktestRequest(
+                    alpha_id=aid,
+                    expression=a.expression,
+                    start_date="2020-01-01",
+                    end_date="2024-12-31",
+                    do_walk_forward=True,
+                    do_oos_test=True,
+                    do_monte_carlo=False,
+                    backtest_mode="wqb",
+                    wqb_universe=wqb_universe,
+                    wqb_delay=wqb_delay,
+                    wqb_neutralization=wqb_neutralization,
+                )
+                submit_resp = await bt_agent.submit_to_wqb(req)
+                if submit_resp.success and submit_resp.submission_id:
+                    # Wait for WQB to finish processing
+                    wqb_result = await bt_agent.wait_for_wqb(
+                        submit_resp.submission_id, aid, a.expression
+                    )
+                    # Build a BacktestResult from WQB metrics
+                    result = self._build_result_from_wqb(aid, a.expression, wqb_result)
+                    results[aid] = result
+                else:
+                    logger.warning("WQB submission failed for %s: %s", aid, submit_resp.message)
+
+        elif backtest_mode == "hybrid":
+            # Phase 1: fast local backtest, filter TOP-N
+            local_results = {}
+            for a in alphas:
+                aid = a.id or uuid.uuid4().hex[:8]
+                req = BacktestRequest(
+                    alpha_id=aid,
+                    expression=a.expression,
+                    start_date="2020-01-01",
+                    end_date="2024-12-31",
+                    do_walk_forward=True,
+                    do_oos_test=True,
+                    do_monte_carlo=False,
+                    data_source=data_source,
+                    symbols=symbols,
+                    file_path=file_path,
+                )
+                resp = bt_agent.run(req)
+                local_results[aid] = resp.result
+
+            # Filter: keep alphas with fitness > 0 or best half
+            scored = [(aid, r) for aid, r in local_results.items()]
+            scored.sort(key=lambda x: x[1].metrics.fitness, reverse=True)
+
+            # Take top 50% but at least 3
+            n_keep = max(3, len(scored) // 2)
+            top_candidates = scored[:n_keep]
+
+            # Phase 2: submit top candidates to WQB for precise metrics
+            for aid, local_result in top_candidates:
+                expr = local_result.expression
+                req = BacktestRequest(
+                    alpha_id=aid,
+                    expression=expr,
+                    start_date="2020-01-01",
+                    end_date="2024-12-31",
+                    do_walk_forward=True,
+                    do_oos_test=True,
+                    do_monte_carlo=False,
+                    backtest_mode="wqb",
+                    wqb_universe=wqb_universe,
+                    wqb_delay=wqb_delay,
+                    wqb_neutralization=wqb_neutralization,
+                )
+                submit_resp = await bt_agent.submit_to_wqb(req)
+                if submit_resp.success and submit_resp.submission_id:
+                    wqb_result = await bt_agent.wait_for_wqb(
+                        submit_resp.submission_id, aid, expr,
+                        max_wait=300, poll_interval=10,
+                    )
+                    result = self._build_result_from_wqb(aid, expr, wqb_result, local_result)
+                    results[aid] = result
+                else:
+                    # Fall back to local metrics if WQB fails
+                    results[aid] = local_result
+                    logger.warning("WQB fallback for %s: %s", aid, submit_resp.message)
+            # Lower-ranked alphas kept with local results
+            for aid, local_result in scored[n_keep:]:
+                results[aid] = local_result
+
         return results
+
+    @staticmethod
+    def _build_result_from_wqb(
+        alpha_id: str, expression: str,
+        wqb_resp: Any, local_result: Optional[BacktestResult] = None,
+    ) -> BacktestResult:
+        """Convert WQB query response into a BacktestResult."""
+        from common.models import BacktestMetrics
+
+        # Build metrics from WQB data or fall back to local
+        if local_result:
+            metrics_dict = local_result.metrics.model_dump()
+        else:
+            metrics_dict = {
+                "ic_mean": 0.0, "ic_std": 1.0, "ic_ir": 0.0,
+                "rank_ic_mean": 0.0, "rank_ic_ir": 0.0,
+                "sharpe": 0.0, "fitness": 0.0, "os_fitness": 0.0,
+                "turnover": 0.0, "drawdown": 0.0, "returns": 0.0,
+                "volatility": 0.0, "max_consecutive_losses": 0,
+                "win_rate": 0.5, "annualized_return": 0.0,
+                "sortino_ratio": 0.0, "calmar_ratio": 0.0,
+                "walk_forward_scores": [],
+                "regime_ic": {},
+                "train_ic_ir": None, "test_ic_ir": None,
+                "mc_p_value": None, "mc_confidence": None,
+            }
+
+        # Override with WQB metrics if available
+        if wqb_resp and wqb_resp.metrics:
+            wqb_m = wqb_resp.metrics
+            # WQB fitness is typically in ['fitness'] or ['evaluationMetrics']['fitness']
+            wqb_fitness = wqb_m.get("fitness") or wqb_m.get("evaluationMetrics", {}).get("fitness")
+            if wqb_fitness is not None:
+                metrics_dict["fitness"] = float(wqb_fitness)
+            wqb_ic = wqb_m.get("ic") or wqb_m.get("evaluationMetrics", {}).get("ic")
+            if wqb_ic is not None:
+                metrics_dict["ic_mean"] = float(wqb_ic)
+            wqb_sharpe = wqb_m.get("sharpeRatio") or wqb_m.get("evaluationMetrics", {}).get("sharpeRatio")
+            if wqb_sharpe is not None:
+                metrics_dict["sharpe"] = float(wqb_sharpe)
+            wqb_turnover = wqb_m.get("turnover") or wqb_m.get("evaluationMetrics", {}).get("turnover")
+            if wqb_turnover is not None:
+                metrics_dict["turnover"] = float(wqb_turnover)
+
+        metrics = BacktestMetrics(**{k: v for k, v in metrics_dict.items() if k in BacktestMetrics.__fields__})
+
+        return BacktestResult(
+            alpha_id=alpha_id,
+            expression=expression,
+            metrics=metrics,
+            start_date="2020-01-01",
+            end_date="2024-12-31",
+        )
 
     async def _critique_alphas(self, alphas: list[AlphaExpression], backtests: dict) -> dict[str, CritiqueResult]:
         """Delegate to Critic Agent."""
@@ -277,7 +440,9 @@ class AgentOrchestrator:
         critic = CriticAgent()
         results = {}
         for a in alphas:
-            aid = a.id or uuid.uuid4().hex[:8]
+            aid = a.id
+            if not aid:
+                continue  # Skip alphas without ID (should not happen)
             bt = backtests.get(aid)
             if bt:
                 metrics_dict = bt.metrics.model_dump() if hasattr(bt, 'metrics') else bt
@@ -320,18 +485,78 @@ class AgentOrchestrator:
 
     async def _predict_alpha_quality(self, alphas: list[AlphaExpression], backtests: dict) -> dict:
         """Delegate to ML Predictor."""
-        # In production: call ml_engine.predict_quality(alphas, backtests)
-        return {}
+        from ml_engine.predictor_v2 import AlphaPredictor
+        predictor = AlphaPredictor()
+        results = predictor.predict_batch(alphas, backtests)
+        return {a_id: p.model_dump() for a_id, p in results.items()}
 
     async def _evolve_top_alphas(self, alphas: list[AlphaExpression], backtests: dict, scores: list) -> dict:
         """Delegate to Evolution Agent."""
-        # In production: call evolution_agent.evolve_top(alphas, backtests, scores)
-        return {}
+        from agents.evolution_agent import EvolutionAgent
+
+        # Convert BacktestResult -> BacktestMetrics dict (evolution_agent expects metrics)
+        metrics_dict = {
+            aid: bt.metrics.model_dump() if hasattr(bt, 'metrics') else bt
+            for aid, bt in backtests.items()
+        }
+        # Convert scores list -> dict keyed by alpha ID
+        scores_map = {a.id: s for a, s in zip(alphas, scores) if a.id}
+
+        evolution = EvolutionAgent()
+        results = evolution.evolve(
+            population=alphas,
+            backtest_results=metrics_dict,
+            scores=scores_map,
+            generations=5,
+        )
+        return {
+            "best_alpha": results.get("best_alpha").model_dump() if results.get("best_alpha") else None,
+            "generation_history": results.get("generation_history", []),
+            "mutations_applied": results.get("mutations_applied", 0),
+            "crossovers_applied": results.get("crossovers_applied", 0),
+        }
 
     async def _optimize_portfolio(self, alpha_ids: list[str], backtests: dict) -> dict:
         """Delegate to Portfolio Agent."""
-        # In production: call portfolio_agent.optimize(alpha_ids, backtests)
-        return {}
+        from common.models import PortfolioConfig
+        from agents.portfolio_agent import PortfolioAgent
+
+        # Convert BacktestResult -> BacktestMetrics dict (portfolio_agent expects metrics)
+        metrics_dict = {
+            aid: bt.metrics.model_dump() if hasattr(bt, 'metrics') else bt
+            for aid, bt in backtests.items()
+        }
+
+        portfolio = PortfolioAgent()
+        config = PortfolioConfig(alphas=alpha_ids, weights=[])
+        return portfolio.optimize(alpha_ids, metrics_dict, config)
+
+    # ── Knowledge Base Integration ───────────────────────────────
+
+    def _record_alpha_memories(self, alphas: list[AlphaExpression], backtests: dict) -> None:
+        """Record alpha outcomes in the knowledge base for continual learning."""
+        from knowledge_base.enhanced_kb import EnhancedKnowledgeBase
+        kb = EnhancedKnowledgeBase()
+        for a in alphas:
+            aid = a.id
+            if not aid:
+                continue
+            bt = backtests.get(aid)
+            if not bt:
+                continue
+            metrics = bt.metrics.model_dump() if hasattr(bt, 'metrics') else bt
+            ic_ir = metrics.get("ic_ir", 0)
+            if abs(ic_ir) > 0.05:
+                kb.record_success(aid, a.expression, metrics)
+            elif abs(ic_ir) < 0.01:
+                kb.record_failure(aid, a.expression, ["low IC IR", "weak signal"], metrics)
+        kb.persist()
+
+    def _persist_kb(self) -> None:
+        """Persist the knowledge base to disk."""
+        from knowledge_base.enhanced_kb import EnhancedKnowledgeBase
+        kb = EnhancedKnowledgeBase()
+        kb.persist()
 
     # ── Messaging Bus ────────────────────────────────────────────
 

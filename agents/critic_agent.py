@@ -78,7 +78,7 @@ class CriticAgent:
         self, metrics: dict, train_metrics: Optional[dict]
     ) -> CritiqueDimension:
         train_ic_ir = train_metrics.get("ic_ir") if train_metrics else None
-        test_ic_ir = metrics.get("test_ic_ir") if train_metrics else None
+        test_ic_ir = metrics.get("test_ic_ir") if metrics else None
 
         if train_ic_ir is not None and test_ic_ir is not None:
             gap = abs(train_ic_ir - test_ic_ir) / (abs(train_ic_ir) + 1e-10)
@@ -321,7 +321,8 @@ class DataLeakageDetector:
         # Pattern 4: Cross-section using future info
         if "group_mean" in expression and "ts_delta" in expression:
             # Combining group stats with delta may leak if group includes future
-            pass
+            issues.append("Combines group_mean with ts_delta — potential cross-sectional look-ahead bias")
+            severity = max(severity, "medium", key=lambda s: ["none", "low", "medium", "high", "critical"].index(s))
 
         if not issues:
             return DataLeakageReport(

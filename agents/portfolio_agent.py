@@ -11,7 +11,6 @@ from typing import Optional
 import numpy as np
 
 from common.models import (
-    AlphaWeight,
     BacktestMetrics,
     PortfolioConfig,
     PortfolioMethod,

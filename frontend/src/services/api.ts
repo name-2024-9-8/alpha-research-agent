@@ -102,15 +102,17 @@ export interface AlphaQualityScore {
   feedback: string[];
 }
 
+export interface CritiqueDimension {
+  dimension: string;
+  score: number;
+  verdict: string;
+  detail: string;
+}
+
 export interface CritiqueResult {
   verdict: string;
   overall_score: number;
-  dimensions: Array<{
-    dimension: string;
-    score: number;
-    verdict: string;
-    detail: string;
-  }>;
+  dimensions: CritiqueDimension[];
   summary: string;
 }
 
@@ -187,6 +189,13 @@ export interface PipelineRequest {
   do_critic: boolean;
   do_evolve: boolean;
   do_predict: boolean;
+  data_source?: string;
+  symbols?: string[];
+  file_path?: string;
+  backtest_mode?: string;  // "local" | "wqb" | "hybrid"
+  wqb_universe?: string;
+  wqb_delay?: number;
+  wqb_neutralization?: string;
 }
 
 export const runPipeline = (params: PipelineRequest) =>
@@ -230,11 +239,62 @@ export interface BacktestParams {
   do_oos_test?: boolean;
   do_monte_carlo?: boolean;
   monte_carlo_simulations?: number;
+  data_source?: string;
+  symbols?: string[];
+  file_path?: string;
+  backtest_mode?: string;
+  wqb_universe?: string;
+  wqb_delay?: number;
+  wqb_neutralization?: string;
+  wqb_instrument_type?: string;
+  wqb_region?: string;
 }
 
 export const runBacktest = (alphaId: string, params: Omit<BacktestParams, "alpha_id">) =>
-  api.post(`/api/alpha/${alphaId}/backtest`, { ...params } as BacktestParams)
-    .then((r) => r.data as { result: BacktestResult; warnings: string[] });
+  api.post(`/api/alpha/${alphaId}/backtest`, { ...params, alpha_id: alphaId } as BacktestParams)
+    .then((r) => r.data as { result: BacktestResult; warnings: string[]; source: string });
+
+// Quick local backtest (alias, same as runBacktest with mode=local)
+export const quickBacktest = (alphaId: string, params: Omit<BacktestParams, "alpha_id">) =>
+  api.post(`/api/alpha/${alphaId}/backtest/quick`, { ...params, alpha_id: alphaId } as BacktestParams)
+    .then((r) => r.data as { result: BacktestResult; warnings: string[]; source: string });
+
+// ── WQB Integration ────────────────────────────────────────────────
+
+export interface WQBSubmitParams {
+  alpha_id: string;
+  expression: string;
+  universe?: string;
+  delay?: number;
+  neutralization?: string;
+  instrument_type?: string;
+}
+
+export interface WQBSubmitResult {
+  success: boolean;
+  submission_id?: string;
+  alpha_id: string;
+  expression: string;
+  message: string;
+  wqb_metrics?: Record<string, any>;
+  status: string;
+}
+
+export interface WQBQueryResult {
+  alpha_id?: string;
+  expression?: string;
+  submission_id?: string;
+  status: string;
+  metrics?: Record<string, any>;
+  error?: string;
+}
+
+export const submitToWQB = (params: WQBSubmitParams) =>
+  api.post("/api/alpha/submit-wqb", params)
+    .then((r) => r.data as WQBSubmitResult);
+
+export const queryWQBStatus = (submissionId: string) =>
+  api.get(`/api/wqb/status/${submissionId}`).then((r) => r.data as WQBQueryResult);
 
 // ── Scoring ────────────────────────────────────────────────────────
 
@@ -247,7 +307,7 @@ export interface ScoreParams {
 
 export const scoreAlpha = (params: ScoreParams) =>
   api.post(`/api/alpha/${params.alpha_id}/score`, params)
-    .then((r) => r.data as AlphaQualityScore);
+    .then((r) => r.data as { score: AlphaQualityScore });
 
 // ── Critique ───────────────────────────────────────────────────────
 

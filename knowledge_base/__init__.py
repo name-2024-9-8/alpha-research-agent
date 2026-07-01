@@ -1,5 +1,5 @@
 """Knowledge Base package."""
 
-from knowledge_base.rag import IMAKnowledgeBase
+from knowledge_base.enhanced_kb import EnhancedKnowledgeBase
 
-__all__ = ["IMAKnowledgeBase"]
+__all__ = ["EnhancedKnowledgeBase"]

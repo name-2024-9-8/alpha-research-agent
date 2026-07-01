@@ -1,10 +1,15 @@
 """
 Backtest Agent — Professional backtesting with Monte Carlo validation,
-data leakage detection, and regime-aware evaluation.
+data leakage detection, regime-aware evaluation, and WQB integration.
+
+Supports dual modes:
+- local: fast backtest on local OHLCV data (seconds)
+- wqb: submit to WorldQuant Brain for precise metrics (async, minutes-hours)
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -23,6 +28,8 @@ from common.models import (
     DailySeries,
     DataLeakageReport,
     DataLeakageType,
+    WQBQueryResponse,
+    WQBSubmissionResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -36,6 +43,7 @@ class BacktestAgent(LegacyBacktestEngine):
     - Regime-aware performance decomposition
     - Walk-forward with configurable folds
     - OOS validation
+    - WQB integration for precise backtest metrics
     """
 
     def run(self, request: BacktestRequest) -> BacktestResponse:
@@ -109,7 +117,106 @@ class BacktestAgent(LegacyBacktestEngine):
             else:
                 warnings.append(f"Monte Carlo: not significant (p={metrics.mc_p_value:.3f})")
 
-        return BacktestResponse(result=result, warnings=warnings)
+        return BacktestResponse(result=result, warnings=warnings, source="local")
+
+    # ── WQB Submission ─────────────────────────────────────────────
+
+    async def submit_to_wqb(self, request: BacktestRequest) -> WQBSubmissionResponse:
+        """Submit alpha expression to WorldQuant Brain for backtesting."""
+        from data_engine.wqb_client import WQBClient
+
+        client = WQBClient()
+        if not client.token:
+            return WQBSubmissionResponse(
+                success=False,
+                alpha_id=request.alpha_id,
+                expression=request.expression,
+                message="WQB token not configured. Set WQB_TOKEN in .env",
+                status="error",
+            )
+
+        resp = client.submit_alpha(
+            expression=request.expression,
+            instrument_type=request.wqb_instrument_type,
+            universe=request.wqb_universe,
+            delay=request.wqb_delay,
+            neutralization=request.wqb_neutralization,
+        )
+
+        if not resp.get("success"):
+            return WQBSubmissionResponse(
+                success=False,
+                alpha_id=request.alpha_id,
+                expression=request.expression,
+                message=resp.get("error", "Submission failed"),
+                status="failed",
+            )
+
+        submission_id = resp.get("submission_id", "")
+        logger.info("Alpha submitted to WQB: id=%s", submission_id)
+
+        return WQBSubmissionResponse(
+            success=True,
+            submission_id=submission_id,
+            alpha_id=request.alpha_id,
+            expression=request.expression,
+            message="Submitted to WorldQuant Brain",
+            status="pending",
+        )
+
+    async def query_wqb_status(self, submission_id: str) -> WQBQueryResponse:
+        """Poll WQB for alpha backtest results. Returns metrics when ready."""
+        from data_engine.wqb_client import WQBClient
+
+        client = WQBClient()
+        if not client.token:
+            return WQBQueryResponse(status="error", error="WQB token not configured")
+
+        # Poll processing status
+        status_resp = client.get_submission_status(submission_id)
+        status = status_resp.get("status", "unknown")
+
+        if status == "ready":
+            # Fetch alpha details (metrics)
+            details = client.get_alpha_details(submission_id)
+            return WQBQueryResponse(
+                submission_id=submission_id,
+                status="ready",
+                metrics=details,
+            )
+        elif status == "failed":
+            return WQBQueryResponse(
+                submission_id=submission_id,
+                status="failed",
+                error=details.get("errorMessage", "Processing failed") if (details := client.get_alpha_details(submission_id)) else None,
+            )
+        else:
+            return WQBQueryResponse(
+                submission_id=submission_id,
+                status=status,
+            )
+
+    async def wait_for_wqb(
+        self, submission_id: str, alpha_id: str, expression: str,
+        max_wait: int = 600, poll_interval: int = 10,
+    ) -> WQBQueryResponse:
+        """Wait for WQB processing to complete, then return metrics."""
+        logger.info("Waiting for WQB result: submission_id=%s (max %ds)", submission_id, max_wait)
+        elapsed = 0
+        while elapsed < max_wait:
+            resp = await self.query_wqb_status(submission_id)
+            if resp.status in ("ready", "failed", "error"):
+                return resp
+            await asyncio.sleep(poll_interval)
+            elapsed += poll_interval
+
+        return WQBQueryResponse(
+            submission_id=submission_id,
+            alpha_id=alpha_id,
+            expression=expression,
+            status="timeout",
+            error=f"Timed out after {max_wait}s",
+        )
 
     def _add_forward_returns(self, df: pl.DataFrame) -> pl.DataFrame:
         """Add forward return columns."""

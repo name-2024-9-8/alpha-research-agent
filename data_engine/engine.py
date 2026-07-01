@@ -138,23 +138,26 @@ class AKShareDataSource:
                     adjust="qfq",  # 前复权
                 )
                 if df is not None and len(df) > 0:
-                    records.append({
-                        "symbol": code,
-                        "date": df["日期"].iloc[0],
-                        "open": float(df["开盘"].iloc[0]),
-                        "high": float(df["最高"].iloc[0]),
-                        "low": float(df["最低"].iloc[0]),
-                        "close": float(df["收盘"].iloc[0]),
-                        "volume": int(df["成交量"].iloc[0]),
-                        "turnover": 0.0,
-                    })
+                    # Column order: 日期(0) 股票代码(1) 开盘(2) 最高(3) 最低(4) 收盘(5) 成交量(6) 成交额(7) 涨跌额(8) 涨跌幅(9) 换手率(10) 市盈率(11)
+                    for _, row in df.iterrows():
+                        records.append({
+                            "symbol": code,
+                            "date": str(row.iloc[0])[:10],
+                            "open": float(row.iloc[2]),
+                            "high": float(row.iloc[3]),
+                            "low": float(row.iloc[4]),
+                            "close": float(row.iloc[5]),
+                            "volume": int(row.iloc[6]),
+                            "turnover": round(float(row.iloc[10]), 6) if len(row) > 10 else 0.0,
+                        })
             except Exception as e:
                 logger.warning("Failed to fetch %s: %s", code, e)
 
         if not records:
             return pl.DataFrame()
 
-        return pl.DataFrame(records).with_columns(pl.col("date").str.to_date())
+        result = pl.DataFrame(records)
+        return result.with_columns(pl.col("date").str.to_date())
 
     def fetch_us_stock(self, symbols: list[str], start: str, end: str) -> pl.DataFrame:
         """Fetch US stock daily OHLCV."""
@@ -166,23 +169,27 @@ class AKShareDataSource:
             try:
                 df = self.ak.stock_us_daily(symbol=sym, adjust="qfq")
                 if df is not None and len(df) > 0:
-                    records.append({
-                        "symbol": sym,
-                        "date": df["日期"].iloc[0],
-                        "open": float(df["开盘"].iloc[0]),
-                        "high": float(df["最高"].iloc[0]),
-                        "low": float(df["最低"].iloc[0]),
-                        "close": float(df["收盘"].iloc[0]),
-                        "volume": int(df["成交量"].iloc[0]),
-                        "turnover": 0.0,
-                    })
+                    for _, row in df.iterrows():
+                        # row is a pandas/polars Series; use .index for column names
+                        date_val = str(row["日期"])[:10] if "日期" in row.index else str(row.name)[:10]
+                        records.append({
+                            "symbol": sym,
+                            "date": date_val,
+                            "open": float(row["开盘"]),
+                            "high": float(row["最高"]),
+                            "low": float(row["最低"]),
+                            "close": float(row["收盘"]),
+                            "volume": int(row["成交量"]),
+                            "turnover": 0.0,
+                        })
             except Exception as e:
                 logger.warning("Failed to fetch US %s: %s", sym, e)
 
         if not records:
             return pl.DataFrame()
 
-        return pl.DataFrame(records).with_columns(pl.col("date").str.to_date())
+        result = pl.DataFrame(records)
+        return result.with_columns(pl.col("date").str.to_date())
 
 
 # ── Tushare Data Source ─────────────────────────────────────────────

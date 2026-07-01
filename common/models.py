@@ -7,7 +7,6 @@ AlphaVersion, ML prediction scores, RL state/action, portfolio constraints, crit
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from datetime import datetime, timezone
 from enum import Enum
@@ -108,7 +107,7 @@ class CritiqueVerdict(str, Enum):
 class DataLeakageType(str, Enum):
     LOOK_AHEAD = "look_ahead"
     SURVIVORSHIP_BIAS = "survivorship_bias"
-    MISaligned_TIMING = "misaligned_timing"
+    MISALIGNED_TIMING = "misaligned_timing"
     SAMPLE_LEAKAGE = "sample_leakage"
     ADVERSARIAL = "adversarial"
     NONE = "none"
@@ -682,11 +681,49 @@ class BacktestRequest(BaseModel):
     data_source: str = "synthetic"  # synthetic | csv | parquet | akshare | tushare
     symbols: Optional[list[str]] = None  # for akshare/tushare
     file_path: Optional[str] = None  # for csv/parquet
+    # WQB mode
+    backtest_mode: str = "local"  # "local" | "wqb"
+    wqb_universe: str = "USA_3000"
+    wqb_delay: int = 0
+    wqb_neutralization: str = "Global"
+    wqb_instrument_type: str = "Equity"
+    wqb_region: str = "USA"
 
 
 class BacktestResponse(BaseModel):
     result: BacktestResult
     warnings: list[str] = []
+    source: str = "local"  # "local" | "wqb"
+
+
+class WQBSubmissionRequest(BaseModel):
+    """Submit alpha expression(s) to WorldQuant Brain."""
+    alpha_id: str
+    expression: str
+    universe: str = "USA_3000"
+    delay: int = 0
+    neutralization: str = "Global"
+    instrument_type: str = "Equity"
+
+
+class WQBSubmissionResponse(BaseModel):
+    success: bool = False
+    submission_id: Optional[str] = None
+    alpha_id: str = ""
+    expression: str = ""
+    message: str = ""
+    wqb_metrics: Optional[dict] = None  # filled when WQB returns results
+    status: str = "pending"  # pending | processing | ready | failed
+
+
+class WQBQueryResponse(BaseModel):
+    """Query WQB alpha results."""
+    alpha_id: str = ""
+    expression: str = ""
+    submission_id: Optional[str] = None
+    status: str = "unknown"  # pending | processing | ready | failed | error
+    metrics: Optional[dict] = None  # fitness, ic, sharpe, etc. from WQB
+    error: Optional[str] = None
 
 
 class ScoreRequest(BaseModel):
@@ -737,6 +774,11 @@ class PipelineRequest(BaseModel):
     data_source: str = "synthetic"  # synthetic | csv | parquet | akshare | tushare
     symbols: Optional[list[str]] = None
     file_path: Optional[str] = None
+    # Pipeline mode: "local" | "wqb" | "hybrid"
+    backtest_mode: str = "local"  # "local"=local only, "wqb"=submit to WQB, "hybrid"=local filter + WQB refine
+    wqb_universe: str = "USA_3000"
+    wqb_delay: int = 0
+    wqb_neutralization: str = "Global"
 
 
 class PipelineResponse(BaseModel):

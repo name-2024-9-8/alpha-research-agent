@@ -43,6 +43,19 @@ const AlphaList: React.FC<Props> = ({ onSelectAlpha }) => {
     }
   };
 
+  // Client-side search filter
+  const filteredAlphas = alphas.filter((a) => {
+    if (!search) return true;
+    const q = search.toLowerCase();
+    return (
+      (a.id || "").toLowerCase().includes(q) ||
+      (a.expression || "").toLowerCase().includes(q) ||
+      (a.hypothesis || "").toLowerCase().includes(q) ||
+      (a.logic_explanation || "").toLowerCase().includes(q) ||
+      (a.tags || []).some((t) => t.toLowerCase().includes(q))
+    );
+  });
+
   useEffect(() => {
     loadData();
   }, [pagination, regionFilter, stageFilter]);
@@ -142,13 +155,13 @@ const AlphaList: React.FC<Props> = ({ onSelectAlpha }) => {
       <Card bordered={false}>
         <Table
           columns={columns}
-          dataSource={alphas}
+          dataSource={filteredAlphas}
           rowKey={(r) => r.id || r.expression}
           loading={loading}
           scroll={{ x: 1200 }}
           pagination={{
             ...pagination,
-            total,
+            total: filteredAlphas.length,
             showSizeChanger: true,
             showTotal: (t) => `共 ${t} 条`,
             onChange: (p, ps) => setPagination({ current: p, pageSize: ps }),

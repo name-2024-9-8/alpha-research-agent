@@ -132,10 +132,6 @@ OPERATOR_TEMPLATES: dict[str, dict] = {
     },
 }
 
-# NOTE: Extended feature pool. Currently only close/open/high/low/volume/returns/turnover
-# are supported by the backtester's _resolve_feature_expr. To use the extra features
-# (rsi, macd, bollinger_upper, bollinger_lower, realized_vol, volume_ratio, momentum, zscore),
-# the backtester evaluator needs to be wired to FeatureStore.compute_batch.
 FEATURE_POOL = ["close", "open", "high", "low", "volume", "returns", "turnover",
                 "rsi", "macd", "bollinger_upper", "bollinger_lower",
                 "realized_vol", "volume_ratio", "momentum", "zscore"]

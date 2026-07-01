@@ -38,6 +38,8 @@ const Dashboard: React.FC = () => {
         do_critic: true,
         do_evolve: false,
         do_predict: true,
+        data_source: "synthetic",
+        backtest_mode: "local",
       });
     } finally {
       setPipelineRunning(false);

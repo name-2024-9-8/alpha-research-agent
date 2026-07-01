@@ -58,10 +58,10 @@ class BacktestEngine:
         # Compute factor values (per-symbol, per-date)
         factor_values = self._compute_factor(df, request.expression)
 
-        # Compute forward returns
+        # Compute forward returns (per-symbol to avoid cross-symbol leakage)
         df = df.with_columns([
-            pl.col("close").shift(-1).alias("close_t1"),
-            pl.col("close").shift(-5).alias("close_t5"),
+            pl.col("close").shift(-1).over("symbol").alias("close_t1"),
+            pl.col("close").shift(-5).over("symbol").alias("close_t5"),
         ]).with_columns([
             ((pl.col("close_t1") - pl.col("close")) / pl.col("close")).alias("fr_1d"),
             ((pl.col("close_t5") - pl.col("close")) / pl.col("close")).alias("fr_5d"),
@@ -154,7 +154,7 @@ class BacktestEngine:
             symbols = request.symbols or []
             if not symbols:
                 # Default: CSI 300 constituents (sample of liquid stocks)
-                symbols = [f"sh{i:06d}" for i in range(1001, 1011)]
+                symbols = [f"{i:06d}" for i in range(600000, 600010)]
             return ak.fetch_a_share(
                 symbols=symbols,
                 start=request.start_date.replace("-", ""),
@@ -475,7 +475,6 @@ class BacktestEngine:
             return expr[1:-1]
         return expr
 
-    @staticmethod
     @staticmethod
     def _extract_inner(expr: str) -> str:
         """Extract content inside outermost parentheses of a function call."""

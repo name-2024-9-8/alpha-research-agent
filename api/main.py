@@ -6,10 +6,12 @@ Combines legacy endpoints with new v2.0 multi-agent system.
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,8 +27,6 @@ from agents.orchestrator import AgentOrchestrator
 from agents.portfolio_agent import PortfolioAgent
 from agents.research_scientist import ResearchScientistAgent
 from agents.rl_agent import RLPPOAgent
-from alpha_generator.agent import AlphaGeneratorAgent as LegacyGenerator
-from backtester.engine import BacktestEngine as LegacyBacktestEngine
 from common.config import settings
 from common.models import (
     AlphaExpression,
@@ -52,46 +52,18 @@ from common.models import (
     VersionLogResponse,
     VersionRollbackRequest,
     VersionRollbackResponse,
+    WQBSubmissionRequest,
+    WQBSubmissionResponse,
+    WQBQueryResponse,
 )
-from evolution_engine.engine import EvolutionEngine as LegacyEvolutionEngine
 from knowledge_base.enhanced_kb import EnhancedKnowledgeBase
-from knowledge_base.rag import IMAKnowledgeBase
 from ml_engine.predictor_v2 import AlphaEmbedder, AlphaPredictor
-from optimizer.auto_optimizer import AutoOptimizerAgent
-from optimizer.portfolio import PortfolioOptimizer
 from scorer.scorer import AlphaScorer
 from system.version_control import AlphaVersionControl
 
-app = FastAPI(
-    title=settings.app_name + " v2.0",
-    description="AI-Powered Alpha Research Factory — Multi-Agent System",
-    version="2.0.0",
-)
-
-# CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # ── Services ───────────────────────────────────────────────────────
 
-# Legacy services (backward compat)
-legacy_generator = LegacyGenerator(
-    knowledge_base=IMAKnowledgeBase(
-        client_id=settings.ima_client_id,
-        api_key=settings.ima_api_key,
-        kb_id=settings.ima_knowledge_base_id,
-    ),
-)
-legacy_backtester = LegacyBacktestEngine()
 legacy_scorer = AlphaScorer()
-legacy_evolution = LegacyEvolutionEngine()
-legacy_portfolio = PortfolioOptimizer()
-legacy_auto_opt = AutoOptimizerAgent()
 
 # v2.0 agents
 kb = EnhancedKnowledgeBase()
@@ -114,6 +86,113 @@ _backtest_store: dict[str, BacktestResult] = {}
 _score_store: dict[str, AlphaQualityScore] = {}
 _critique_store: dict[str, CritiqueResult] = {}
 _prediction_store: dict[str, MLPrediction] = {}
+
+# ── Store Persistence ───────────────────────────────────────────────
+
+_STORE_PATH = Path(__file__).parent.parent / "data" / "api_stores.json"
+
+
+def _serialize(obj: Any) -> Any:  # noqa: ANN401
+    """Convert a Pydantic model or primitive to a JSON-serializable dict."""
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump()
+    if hasattr(obj, "dict"):  # pydantic v1 compat
+        return obj.dict()
+    return obj
+
+
+def _deserialize_alpha(data: dict) -> AlphaExpression:
+    return AlphaExpression(**{k: v for k, v in data.items() if k in AlphaExpression.model_fields})
+
+
+def _deserialize_backtest(data: dict) -> BacktestResult:
+    return BacktestResult(**{k: v for k, v in data.items() if k in BacktestResult.model_fields})
+
+
+def _deserialize_score(data: dict) -> AlphaQualityScore:
+    return AlphaQualityScore(**{k: v for k, v in data.items() if k in AlphaQualityScore.model_fields})
+
+
+def _deserialize_critique(data: dict) -> CritiqueResult:
+    return CritiqueResult(**{k: v for k, v in data.items() if k in CritiqueResult.model_fields})
+
+
+def _deserialize_prediction(data: dict) -> MLPrediction:
+    return MLPrediction(**{k: v for k, v in data.items() if k in MLPrediction.model_fields})
+
+
+def persist_stores() -> bool:
+    """Serialize all in-memory stores to JSON."""
+    try:
+        _STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "alphas": {k: _serialize(v) for k, v in _alpha_store.items()},
+            "backtests": {k: _serialize(v) for k, v in _backtest_store.items()},
+            "scores": {k: _serialize(v) for k, v in _score_store.items()},
+            "critiques": {k: _serialize(v) for k, v in _critique_store.items()},
+            "predictions": {k: _serialize(v) for k, v in _prediction_store.items()},
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _STORE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+        logger.info("API stores persisted to {}", _STORE_PATH)
+        return True
+    except Exception as e:
+        logger.error("Failed to persist stores: {}", e)
+        return False
+
+
+def load_stores() -> None:
+    """Load all in-memory stores from JSON file."""
+    if not _STORE_PATH.exists():
+        logger.info("No persisted stores found, starting fresh")
+        return
+    try:
+        data = json.loads(_STORE_PATH.read_text())
+        for k, v in data.get("alphas", {}).items():
+            _alpha_store[k] = _deserialize_alpha(v)
+        for k, v in data.get("backtests", {}).items():
+            _backtest_store[k] = _deserialize_backtest(v)
+        for k, v in data.get("scores", {}).items():
+            _score_store[k] = _deserialize_score(v)
+        for k, v in data.get("critiques", {}).items():
+            _critique_store[k] = _deserialize_critique(v)
+        for k, v in data.get("predictions", {}).items():
+            _prediction_store[k] = _deserialize_prediction(v)
+        logger.info("Loaded stores: {} alphas, {} backtests, {} scores, {} critiques, {} predictions",
+                     len(_alpha_store), len(_backtest_store), len(_score_store),
+                     len(_critique_store), len(_prediction_store))
+    except Exception as e:
+        logger.error("Failed to load stores: {}", e)
+
+
+# ── Lifespan (startup/shutdown) ──────────────────────────────────────
+
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Load stores on startup, persist on shutdown."""
+    load_stores()
+    yield
+    persist_stores()
+
+
+app = FastAPI(
+    title=settings.app_name + " v2.0",
+    description="AI-Powered Alpha Research Factory — Multi-Agent System",
+    version="2.0.0",
+    lifespan=lifespan,
+)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # ── Health ─────────────────────────────────────────────────────────
@@ -140,6 +219,10 @@ async def api_run_pipeline(req: PipelineRequest):
         data_source=req.data_source,
         symbols=req.symbols,
         file_path=req.file_path,
+        backtest_mode=req.backtest_mode,
+        wqb_universe=req.wqb_universe,
+        wqb_delay=req.wqb_delay,
+        wqb_neutralization=req.wqb_neutralization,
     )
     return results
 
@@ -161,6 +244,7 @@ def api_generate_alpha(req: GenerateAlphaRequest):
     for a in alphas:
         a.id = str(uuid.uuid4())[:8]
         _alpha_store[a.id] = a
+    persist_stores()
 
     return GenerateAlphaResponse(
         alphas=alphas,
@@ -189,6 +273,42 @@ def api_backtest(alpha_id: str, req: BacktestRequest):
     req.alpha_id = alpha_id
     result = backtester.run(req)
     _backtest_store[alpha_id] = result.result
+    persist_stores()
+    return result
+
+
+@app.post("/api/alpha/{alpha_id}/backtest/quick", response_model=BacktestResponse)
+def api_quick_backtest(alpha_id: str, req: BacktestRequest):
+    """Fast local backtest using OHLCV data (no WQB needed). Alias for backtest with mode=local."""
+    req.backtest_mode = "local"
+    req.alpha_id = alpha_id
+    result = backtester.run(req)
+    _backtest_store[alpha_id] = result.result
+    persist_stores()
+    return result
+
+
+@app.post("/api/alpha/submit-wqb", response_model=WQBSubmissionResponse)
+async def api_submit_to_wqb(req: WQBSubmissionRequest):
+    """Submit alpha expression to WorldQuant Brain for precise backtesting."""
+    from common.models import BacktestRequest
+    req_bt = BacktestRequest(
+        alpha_id=req.alpha_id,
+        expression=req.expression,
+        backtest_mode="wqb",
+        wqb_universe=req.universe,
+        wqb_delay=req.delay,
+        wqb_neutralization=req.neutralization,
+        wqb_instrument_type=req.instrument_type,
+    )
+    result = await backtester.submit_to_wqb(req_bt)
+    return result
+
+
+@app.get("/api/wqb/status/{submission_id}")
+async def api_wqb_status(submission_id: str):
+    """Query WQB processing status and get backtest metrics when ready."""
+    result = await backtester.query_wqb_status(submission_id)
     return result
 
 
@@ -203,6 +323,7 @@ def api_score_alpha(alpha_id: str, req: ScoreRequest):
     _score_store[alpha_id] = score.score
     if alpha_id in _alpha_store:
         _alpha_store[alpha_id].fitness = score.score.overall
+    persist_stores()
     return score
 
 
@@ -224,6 +345,7 @@ def api_critique(alpha_id: str, req: CritiqueRequest):
         if result.verdict.value == "reject":
             _alpha_store[alpha_id].stage = AlphaStage.CRITIQUE_REJECTED
 
+    persist_stores()
     return CritiqueResponse(result=result)
 
 
@@ -377,7 +499,7 @@ def api_version_commit(alpha_id: str, req: VersionCommitRequest):
     )
 
     new_alpha = AlphaExpression(
-        id=str(uuid.uuid4())[:8],
+        id=alpha_id,  # Reuse same ID to keep version history connected
         expression=req.new_expression,
         region=alpha.region,
         universe=alpha.universe,
@@ -388,7 +510,7 @@ def api_version_commit(alpha_id: str, req: VersionCommitRequest):
         generation_trace=alpha.generation_trace + [{"version": version.version, "action": req.reason}],
     )
     new_alpha.dna = alpha.dna
-    _alpha_store[new_alpha.id] = new_alpha
+    _alpha_store[alpha_id] = new_alpha
 
     log = vc.get_log(alpha_id)
     return {"log": [v.model_dump() for v in log.versions] if log else []}

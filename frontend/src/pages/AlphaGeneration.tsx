@@ -39,6 +39,7 @@ const AlphaGeneration: React.FC = () => {
   const [results, setResults] = useState<AlphaExpression[]>([]);
 
   const handleSubmit = async () => {
+    setLoading(true);
     try {
       const values = await form.validateFields();
       const params: GenerateAlphaParams = {

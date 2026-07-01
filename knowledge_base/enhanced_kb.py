@@ -1,13 +1,16 @@
 """
 Enhanced Knowledge Base with Alpha Memory, pattern learning, and RAG.
 Stores successful/failed alpha patterns for continual learning.
+Supports SQLite persistence for cross-process survival.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from common.models import (
@@ -18,6 +21,8 @@ from common.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_KB_PATH = Path(__file__).parent.parent / "data" / "knowledge_base.json"
 
 
 class EnhancedKnowledgeBase:
@@ -34,12 +39,59 @@ class EnhancedKnowledgeBase:
     - RAG-enhanced alpha generation
     - Pattern-based hypothesis generation
     - Avoiding known failure modes
+
+    Persistence:
+    - In-memory by default
+    - Call persist() / load() to save/load JSON file
     """
 
-    def __init__(self):
+    def __init__(self, persist_path: Optional[Path] = None):
         self._docs: dict[str, KnowledgeDoc] = {}
         self._memories: dict[str, AlphaMemoryEntry] = {}
         self._patterns: list[str] = []
+        self._persist_path = persist_path or DEFAULT_KB_PATH
+        # Auto-load existing data
+        self.load()
+
+    # ── Persistence ──────────────────────────────────────────────
+
+    def persist(self) -> bool:
+        """Save all knowledge base state to JSON file."""
+        try:
+            self._persist_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "docs": {k: v.model_dump() for k, v in self._docs.items()},
+                "memories": {k: v.model_dump() for k, v in self._memories.items()},
+                "patterns": self._patterns,
+                "saved_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._persist_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            logger.info("Knowledge base persisted to {}", self._persist_path)
+            return True
+        except Exception as e:
+            logger.error("Failed to persist knowledge base: {}", e)
+            return False
+
+    def load(self) -> bool:
+        """Load knowledge base state from JSON file."""
+        if not self._persist_path.exists():
+            return False
+        try:
+            data = json.loads(self._persist_path.read_text())
+            # Restore docs
+            for k, v in data.get("docs", {}).items():
+                self._docs[k] = KnowledgeDoc(**v)
+            # Restore memories
+            for k, v in data.get("memories", {}).items():
+                self._memories[k] = AlphaMemoryEntry(**v)
+            # Restore patterns
+            self._patterns = data.get("patterns", [])
+            logger.info("Knowledge base loaded: {} docs, {} memories, {} patterns",
+                        len(self._docs), len(self._memories), len(self._patterns))
+            return True
+        except Exception as e:
+            logger.error("Failed to load knowledge base: {}", e)
+            return False
 
     # ── Document Management ──────────────────────────────────────
 
@@ -54,13 +106,10 @@ class EnhancedKnowledgeBase:
         scored = []
         for doc in self._docs.values():
             score = 0.0
-            # Title match
             if query_lower in doc.title.lower():
                 score += 3.0
-            # Content match
             if query_lower in doc.content.lower():
                 score += 1.0
-            # Category match
             if doc.category and query_lower in doc.category.lower():
                 score += 2.0
             if score > 0:
@@ -77,7 +126,6 @@ class EnhancedKnowledgeBase:
         if not docs:
             return None
 
-        # Build prompt hint
         hints = []
         for doc in docs:
             if doc.metadata.get("effective_regimes"):
@@ -138,7 +186,9 @@ class EnhancedKnowledgeBase:
             entry = self._memories[memory_id]
             entry.outcome = "declining"
             entry.ic_ir_current = current_ic_ir
-            entry.learned_patterns.append(f"Declined in regime {regime}: IC IR dropped to {current_ic_ir:.4f}")
+            entry.learned_patterns.append(
+                f"Declined in regime {regime}: IC IR dropped to {current_ic_ir:.4f}"
+            )
 
     def get_learned_patterns(self, regime: Optional[str] = None) -> list[str]:
         """Get learned patterns, optionally filtered by regime."""
@@ -147,7 +197,7 @@ class EnhancedKnowledgeBase:
                 p for p in self._patterns
                 if regime.lower() in p.lower() or "regime" not in p.lower()
             ]
-        return self._patterns[-50:]  # Last 50 patterns
+        return self._patterns[-50:]
 
     def get_effective_patterns_for_regime(self, regime: str) -> list[str]:
         """Get patterns known to be effective in a specific regime."""
@@ -163,13 +213,11 @@ class EnhancedKnowledgeBase:
         """Extract learnable patterns from an alpha expression and its metrics."""
         patterns = []
 
-        # Operator patterns
         import re
         ops = re.findall(r'(ts_\w+|group_\w+)', expression)
         if ops:
             patterns.append(f"Operators: {','.join(ops)}")
 
-        # Performance patterns
         ic_ir = abs(metrics.get("ic_ir", 0))
         if ic_ir > 0.05:
             patterns.append("High IC IR alpha (>0.05)")

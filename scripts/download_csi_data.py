@@ -27,18 +27,18 @@ OUTPUT_FILE = DATA_DIR / "market_data.parquet"
 # Default symbol lists
 CSI300_SYMBOLS = [
     # Liquid large-cap A-shares (sample subset for quick download)
-    "sh600000", "sh600036", "sh601318", "sz000858", "sh600519",
-    "sz000333", "sh601012", "sz002594", "sh600276", "sz000001",
-    "sh601166", "sz002415", "sh600030", "sz000725", "sh601888",
-    "sz002371", "sh600809", "sz000568", "sh600104", "sz002304",
-    "sh601857", "sh600900", "sz002475", "sh601288", "sh600048",
-    "sz002410", "sh601398", "sz000002", "sh600309", "sh601668",
+    "600000", "600036", "601318", "000858", "600519",
+    "000333", "601012", "002594", "600276", "000001",
+    "601166", "002415", "600030", "000725", "601888",
+    "002371", "600809", "000568", "600104", "002304",
+    "601857", "600900", "002475", "601288", "600048",
+    "002410", "601398", "000002", "600309", "601668",
 ]
 
 CSI500_SYMBOLS = [
     # Liquid mid-cap A-shares (sample subset)
-    "sh600519", "sz000661", "sh600276", "sz002304", "sh601012",
-    "sz002415", "sh600809", "sz000568", "sh600104", "sz002371",
+    "600519", "000661", "600276", "002304", "601012",
+    "002415", "600809", "000568", "600104", "002371",
 ]
 
 
@@ -63,16 +63,18 @@ def download_with_akshare(symbols: list[str], start_date: str = "20200101", end_
             if df is None or len(df) == 0:
                 logger.warning("No data for %s", code)
                 continue
+            # AKShare returns pandas DataFrame with Chinese column names.
+            # Column order: 日期(0) 股票代码(1) 开盘(2) 最高(3) 最低(4) 收盘(5) 成交量(6) 成交额(7) 涨跌额(8) 涨跌幅(9) 换手率(10) 市盈率(11)
             for _, row in df.iterrows():
                 records.append({
-                    "date": str(row["日期"])[:10],
+                    "date": str(row.iloc[0]),
                     "symbol": code,
-                    "open": float(row["开盘"]),
-                    "high": float(row["最高"]),
-                    "low": float(row["最低"]),
-                    "close": float(row["收盘"]),
-                    "volume": int(row["成交量"]),
-                    "turnover": round(float(row["成交额"]) / 1e8, 6) if "成交额" in row.columns else 0.0,
+                    "open": float(row.iloc[2]),
+                    "high": float(row.iloc[3]),
+                    "low": float(row.iloc[4]),
+                    "close": float(row.iloc[5]),
+                    "volume": int(row.iloc[6]),
+                    "turnover": round(float(row.iloc[10]), 6) if len(row) > 10 else 0.0,
                 })
             logger.info("Downloaded %d days for %s", len(df), code)
         except Exception as e:

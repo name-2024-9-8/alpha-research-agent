@@ -114,10 +114,8 @@ class AlphaScorer:
                     score += 30
                 elif ratio > 0.5:
                     score += 15
-                elif ratio > 0:
+                elif ratio > 0.1:
                     score += 5
-                else:
-                    score -= 20
 
         return min(100, max(0, score))
 
