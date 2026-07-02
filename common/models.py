@@ -796,6 +796,12 @@ class EvolutionRequest(BaseModel):
     crossover_rate: float = 0.4
 
 
+class EvolutionPopulationRequest(BaseModel):
+    """Request body for /api/alpha/evolve with full alpha objects."""
+    population: list[AlphaExpression] = []
+    generations: int = 10
+
+
 class EvolutionResponse(BaseModel):
     best_alpha: AlphaExpression
     generation_history: list[dict[str, Any]]
@@ -835,6 +841,35 @@ class VersionCommitRequest(BaseModel):
 
 class VersionLogResponse(BaseModel):
     log: AlphaVersionLog
+
+
+class PredictRequest(BaseModel):
+    """Prediction request for an alpha."""
+    alpha_id: str
+    expression: str
+    backtest_metrics: dict[str, float] = Field(default_factory=dict)
+
+
+class EmbedRequest(BaseModel):
+    """Embedding request for an alpha."""
+    alpha_id: str
+    expression: str
+
+
+class OptimizePortfolioRequest(BaseModel):
+    """Portfolio optimization request."""
+    alphas: list[str] = Field(default_factory=list)
+    max_weight: float = 0.25
+    long_short: bool = True
+    beta_neutral: bool = True
+    industry_neutral: bool = False
+    method: str = "markowitz"
+
+
+class SearchKnowledgeRequest(BaseModel):
+    """Knowledge search request."""
+    query: str
+    limit: int = 10
 
 
 class VersionRollbackRequest(BaseModel):

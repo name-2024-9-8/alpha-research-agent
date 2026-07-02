@@ -6,16 +6,58 @@ Combines legacy endpoints with new v2.0 multi-agent system.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from loguru import logger
+from concurrent.futures import ThreadPoolExecutor
+
+# Redirect stdlib logging to loguru so all modules (scorer, backtester, etc.) emit to the same sink
+_logging_handler_id = None
+
+
+def _setup_logging() -> None:
+    """Route Python's stdlib logging through loguru."""
+    global _logging_handler_id
+    logger.remove(None)  # Remove default handler
+    logger.add(
+        lambda msg: print(msg, end="", flush=True),
+        level="INFO",
+        format="{time:YYYY-MM-DD HH:mm:ss} | {level:<7} | {name}:{function}:{line} - {message}",
+        colorize=False,
+    )
+
+    class LoguruHandler(logging.Handler):
+        """Bridge stdlib logging.Handler → loguru."""
+        def emit(self, record):
+            try:
+                log_record = self.format(record)
+                level = record.levelname.lower()
+                if level == "warning":
+                    logger.warning(log_record)
+                elif level == "error":
+                    logger.error(log_record)
+                elif level == "critical":
+                    logger.critical(log_record)
+                elif level == "debug":
+                    logger.debug(log_record)
+                else:
+                    logger.info(log_record)
+            except Exception:
+                logging.Handler.handleError(self, record)
+
+    root_logger = logging.getLogger()
+    root_logger.addHandler(LoguruHandler())
+    root_logger.setLevel(logging.INFO)
 
 from agents.alpha_doctor import AlphaDoctorAgent
 from agents.alpha_generator_v2 import AlphaGeneratorAgent
@@ -41,13 +83,19 @@ from common.models import (
     CritiqueResponse,
     CritiqueResult,
     DailySeries,
+    DiagnoseRequest,
+    EmbedRequest,
+    EvolutionPopulationRequest,
     GenerateAlphaRequest,
     GenerateAlphaResponse,
+    OptimizePortfolioRequest,
+    PredictRequest,
     MLPrediction,
     PipelineRequest,
     PortfolioConfig,
     ScoreRequest,
     ScoreResponse,
+    SearchKnowledgeRequest,
     VersionCommitRequest,
     VersionLogResponse,
     VersionRollbackRequest,
@@ -80,12 +128,16 @@ portfolio = PortfolioAgent()
 ml_predictor = AlphaPredictor()
 rl_agent = RLPPOAgent()
 
-# In-memory stores
+# In-memory stores with thread-safe access
 _alpha_store: dict[str, AlphaExpression] = {}
 _backtest_store: dict[str, BacktestResult] = {}
 _score_store: dict[str, AlphaQualityScore] = {}
 _critique_store: dict[str, CritiqueResult] = {}
 _prediction_store: dict[str, MLPrediction] = {}
+_store_lock = threading.Lock()
+
+# Thread pool for blocking operations
+_pipeline_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipeline")
 
 # ── Store Persistence ───────────────────────────────────────────────
 
@@ -173,6 +225,7 @@ from contextlib import asynccontextmanager
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Load stores on startup, persist on shutdown."""
+    _setup_logging()
     load_stores()
     yield
     persist_stores()
@@ -188,11 +241,41 @@ app = FastAPI(
 # CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+# ── API Key Authentication ─────────────────────────────────────────
+
+security = HTTPBearer(auto_error=False)
+
+
+def _verify_api_key(credentials: HTTPAuthorizationCredentials | None = Depends(security)) -> None:
+    """Verify the incoming request has a valid API key."""
+    api_key = settings.api_key
+    # Allow unauthenticated access in debug mode for local dev
+    if settings.debug:
+        return
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="API key not configured. Set API_KEY environment variable.",
+        )
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing API key. Send 'Authorization: Bearer <key>' header.",
+        )
+    if credentials.credentials != api_key:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid API key.",
+        )
+
+
+require_auth = Depends(_verify_api_key)
 
 
 # ── Health ─────────────────────────────────────────────────────────
@@ -205,32 +288,36 @@ def health_check():
 # ── Full Pipeline ──────────────────────────────────────────────────
 
 @app.post("/api/pipeline/run")
-async def api_run_pipeline(req: PipelineRequest):
+async def api_run_pipeline(req: PipelineRequest, _auth=require_auth):
     """Execute the full research pipeline with 8 agents."""
-    results = await orchestrator.run_full_pipeline(
-        hypothesis=req.hypothesis,
-        region=req.region.value,
-        universe=req.universe.value,
-        max_count=req.max_count,
-        min_ic_ir=req.min_ic_ir_threshold,
-        do_critic=req.do_critic,
-        do_evolve=req.do_evolve,
-        do_predict=req.do_predict,
-        data_source=req.data_source,
-        symbols=req.symbols,
-        file_path=req.file_path,
-        backtest_mode=req.backtest_mode,
-        wqb_universe=req.wqb_universe,
-        wqb_delay=req.wqb_delay,
-        wqb_neutralization=req.wqb_neutralization,
-    )
+    # Run blocking orchestrator in thread pool to avoid event loop stall
+    loop = asyncio.get_running_loop()
+    def _run():
+        return orchestrator.run_full_pipeline_sync(
+            hypothesis=req.hypothesis,
+            region=req.region.value,
+            universe=req.universe.value,
+            max_count=req.max_count,
+            min_ic_ir=req.min_ic_ir_threshold,
+            do_critic=req.do_critic,
+            do_evolve=req.do_evolve,
+            do_predict=req.do_predict,
+            data_source=req.data_source,
+            symbols=req.symbols,
+            file_path=req.file_path,
+            backtest_mode=req.backtest_mode,
+            wqb_universe=req.wqb_universe,
+            wqb_delay=req.wqb_delay,
+            wqb_neutralization=req.wqb_neutralization,
+        )
+    results = await loop.run_in_executor(_pipeline_executor, _run)
     return results
 
 
 # ── Alpha Generation ───────────────────────────────────────────────
 
 @app.post("/api/alpha/generate", response_model=GenerateAlphaResponse)
-def api_generate_alpha(req: GenerateAlphaRequest):
+def api_generate_alpha(req: GenerateAlphaRequest, _auth=require_auth):
     """Generate new alpha expressions using v2 multi-agent system."""
     alphas = generator.generate(
         hypothesis=req.hypothesis,
@@ -243,7 +330,8 @@ def api_generate_alpha(req: GenerateAlphaRequest):
     )
     for a in alphas:
         a.id = str(uuid.uuid4())[:8]
-        _alpha_store[a.id] = a
+        with _store_lock:
+            _alpha_store[a.id] = a
     persist_stores()
 
     return GenerateAlphaResponse(
@@ -254,7 +342,7 @@ def api_generate_alpha(req: GenerateAlphaRequest):
 
 # ── Research Directions ────────────────────────────────────────────
 
-@app.post("/api/research/directions")
+@app.post("/api/research/directions", _auth=require_auth)
 def api_research_directions(hypothesis: str = "", market_regime: str = "sideways"):
     """Get research directions from the Research Scientist Agent."""
     market_state = market_analyst.analyze()
@@ -268,28 +356,30 @@ def api_research_directions(hypothesis: str = "", market_regime: str = "sideways
 # ── Backtesting ────────────────────────────────────────────────────
 
 @app.post("/api/alpha/{alpha_id}/backtest", response_model=BacktestResponse)
-def api_backtest(alpha_id: str, req: BacktestRequest):
+def api_backtest(alpha_id: str, req: BacktestRequest, _auth=require_auth):
     """Run enhanced backtest with Monte Carlo, leakage detection, regime decomposition."""
     req.alpha_id = alpha_id
     result = backtester.run(req)
-    _backtest_store[alpha_id] = result.result
+    with _store_lock:
+        _backtest_store[alpha_id] = result.result
     persist_stores()
     return result
 
 
 @app.post("/api/alpha/{alpha_id}/backtest/quick", response_model=BacktestResponse)
-def api_quick_backtest(alpha_id: str, req: BacktestRequest):
+def api_quick_backtest(alpha_id: str, req: BacktestRequest, _auth=require_auth):
     """Fast local backtest using OHLCV data (no WQB needed). Alias for backtest with mode=local."""
     req.backtest_mode = "local"
     req.alpha_id = alpha_id
     result = backtester.run(req)
-    _backtest_store[alpha_id] = result.result
+    with _store_lock:
+        _backtest_store[alpha_id] = result.result
     persist_stores()
     return result
 
 
 @app.post("/api/alpha/submit-wqb", response_model=WQBSubmissionResponse)
-async def api_submit_to_wqb(req: WQBSubmissionRequest):
+async def api_submit_to_wqb(req: WQBSubmissionRequest, _auth=require_auth):
     """Submit alpha expression to WorldQuant Brain for precise backtesting."""
     from common.models import BacktestRequest
     req_bt = BacktestRequest(
@@ -306,7 +396,7 @@ async def api_submit_to_wqb(req: WQBSubmissionRequest):
 
 
 @app.get("/api/wqb/status/{submission_id}")
-async def api_wqb_status(submission_id: str):
+async def api_wqb_status(submission_id: str, _auth=require_auth):
     """Query WQB processing status and get backtest metrics when ready."""
     result = await backtester.query_wqb_status(submission_id)
     return result
@@ -315,20 +405,21 @@ async def api_wqb_status(submission_id: str):
 # ── Critique ───────────────────────────────────────────────────────
 
 @app.post("/api/alpha/{alpha_id}/score", response_model=ScoreResponse)
-def api_score_alpha(alpha_id: str, req: ScoreRequest):
+def api_score_alpha(alpha_id: str, req: ScoreRequest, _auth=require_auth):
     """Score alpha quality based on backtest metrics."""
     if req.alpha_id != alpha_id:
         raise HTTPException(status_code=400, detail="alpha_id mismatch")
     score = legacy_scorer.score(req)
-    _score_store[alpha_id] = score.score
-    if alpha_id in _alpha_store:
-        _alpha_store[alpha_id].fitness = score.score.overall
+    with _store_lock:
+        _score_store[alpha_id] = score.score
+        if alpha_id in _alpha_store:
+            _alpha_store[alpha_id].fitness = score.score.overall
     persist_stores()
     return score
 
 
 @app.post("/api/alpha/{alpha_id}/critique", response_model=CritiqueResponse)
-def api_critique(alpha_id: str, req: CritiqueRequest):
+def api_critique(alpha_id: str, req: CritiqueRequest, _auth=require_auth):
     """Comprehensive alpha critique: overfitting, beta exposure, leakage, turnover risk."""
     if req.alpha_id != alpha_id:
         raise HTTPException(status_code=400, detail="alpha_id mismatch")
@@ -338,12 +429,12 @@ def api_critique(alpha_id: str, req: CritiqueRequest):
         metrics=req.backtest_metrics,
         correlations=req.correlations,
     )
-    _critique_store[alpha_id] = result
-
-    if alpha_id in _alpha_store:
-        _alpha_store[alpha_id].critique = result
-        if result.verdict.value == "reject":
-            _alpha_store[alpha_id].stage = AlphaStage.CRITIQUE_REJECTED
+    with _store_lock:
+        _critique_store[alpha_id] = result
+        if alpha_id in _alpha_store:
+            _alpha_store[alpha_id].critique = result
+            if result.verdict.value == "reject":
+                _alpha_store[alpha_id].stage = AlphaStage.CRITIQUE_REJECTED
 
     persist_stores()
     return CritiqueResponse(result=result)
@@ -351,18 +442,18 @@ def api_critique(alpha_id: str, req: CritiqueRequest):
 
 # ── Diagnosis ──────────────────────────────────────────────────────
 
-@app.post("/api/alpha/{alpha_id}/diagnose")
-def api_diagnose(alpha_id: str, req: dict):
+@app.post("/api/alpha/{alpha_id}/diagnose", _auth=require_auth)
+def api_diagnose(alpha_id: str, req: DiagnoseRequest):
     """Deep diagnosis of alpha performance with targeted prescriptions."""
     alpha = AlphaExpression(
-        id=req.get("alpha_id", alpha_id),
-        expression=req.get("expression", ""),
+        id=req.alpha_id,
+        expression=req.expression,
         region="USA",
         universe="USA_3000",
     )
-    metrics = BacktestMetrics(**req.get("metrics", {}))
+    metrics = BacktestMetrics(**req.metrics)
     diagnosis = doctor.diagnose(alpha, metrics)
-    if diagnosis["prescriptions"]:
+    if diagnosis.get("prescriptions"):
         modified = doctor.prescribe(diagnosis)
         diagnosis["modified_expression"] = modified.expression
     return diagnosis
@@ -370,48 +461,40 @@ def api_diagnose(alpha_id: str, req: dict):
 
 # ── ML Prediction ──────────────────────────────────────────────────
 
-@app.post("/api/alpha/{alpha_id}/predict")
-def api_predict(alpha_id: str, expression: str, backtest_metrics: dict):
+@app.post("/api/alpha/{alpha_id}/predict", _auth=require_auth)
+def api_predict(alpha_id: str, req: PredictRequest):
     """ML-based prediction of future alpha quality and lifespan."""
-    alpha = AlphaExpression(id=alpha_id, expression=expression)
-    pred = ml_predictor.predict(alpha, backtest_metrics)
-    _prediction_store[alpha_id] = pred
+    alpha = AlphaExpression(id=req.alpha_id, expression=req.expression)
+    pred = ml_predictor.predict(alpha, req.backtest_metrics)
+    with _store_lock:
+        _prediction_store[alpha_id] = pred
     return pred.model_dump()
 
 
 # ── Alpha Embedding ────────────────────────────────────────────────
 
-@app.post("/api/alpha/{alpha_id}/embed")
-def api_embed(alpha_id: str, expression: str):
+@app.post("/api/alpha/{alpha_id}/embed", _auth=require_auth)
+def api_embed(alpha_id: str, req: EmbedRequest):
     """Generate embedding for alpha similarity search and clustering."""
-    alpha = AlphaExpression(id=alpha_id, expression=expression)
+    alpha = AlphaExpression(id=req.alpha_id, expression=req.expression)
     embedding = AlphaEmbedder.embed(alpha)
     return {"alpha_id": alpha_id, "embedding": embedding, "dimension": len(embedding)}
 
 
 # ── Evolution ──────────────────────────────────────────────────────
 
-@app.post("/api/alpha/evolve")
-def api_evolve_alphas(request: dict):
+@app.post("/api/alpha/evolve", _auth=require_auth)
+def api_evolve_alphas(request: EvolutionPopulationRequest):
     """Run evolutionary optimization with multi-objective fitness."""
-    alphas_data = request.get("population", [])
-    if not alphas_data:
+    population = request.population
+    if not population:
         raise HTTPException(status_code=400, detail="No alphas in population")
-
-    population = []
-    for a in alphas_data:
-        population.append(AlphaExpression(
-            id=a.get("id", str(uuid.uuid4())[:8]),
-            expression=a["expression"],
-            region=a.get("region", "USA"),
-            universe=a.get("universe", "USA_3000"),
-        ))
 
     results = evolution.evolve(
         population=population,
         backtest_results={},
         scores={},
-        generations=request.get("generations", 10),
+        generations=request.generations,
     )
 
     tree_data = None
@@ -434,10 +517,10 @@ def api_evolve_alphas(request: dict):
 
 # ── Portfolio ──────────────────────────────────────────────────────
 
-@app.post("/api/portfolio/optimize")
-def api_optimize_portfolio(request: dict):
+@app.post("/api/portfolio/optimize", _auth=require_auth)
+def api_optimize_portfolio(request: OptimizePortfolioRequest):
     """Optimize multi-alpha portfolio with risk controls."""
-    alpha_ids = request.get("alphas", [])
+    alpha_ids = request.alphas
     if not alpha_ids:
         raise HTTPException(status_code=400, detail="No alphas provided")
 
@@ -450,22 +533,22 @@ def api_optimize_portfolio(request: dict):
     config = PortfolioConfig(
         alphas=alpha_ids,
         weights=[],
-        max_single_alpha_weight=request.get("max_weight", 0.25),
-        long_short=request.get("long_short", True),
-        beta_neutral=request.get("beta_neutral", True),
-        industry_neutral=request.get("industry_neutral", False),
-        method=request.get("method", "markowitz"),
+        max_single_alpha_weight=request.max_weight,
+        long_short=request.long_short,
+        beta_neutral=request.beta_neutral,
+        industry_neutral=request.industry_neutral,
+        method=request.method,
     )
     return portfolio.optimize(alpha_ids, backtest_metrics, config)
 
 
 # ── RL Training ────────────────────────────────────────────────────
 
-@app.post("/api/rl/train")
+@app.post("/api/rl/train", _auth=require_auth)
 def api_rl_train(alpha_ids: list[str] = [], episodes: int = 100):
     """Train RL agent for dynamic alpha portfolio management."""
-    alpha_metrics = []
-    for aid in alpha_ids[:rl_agent.n_alphas]:
+    # Fix: use alpha_ids length, not rl_agent.n_alphas
+    for aid in alpha_ids[:max(len(alpha_ids), 1)]:
         bt = _backtest_store.get(aid)
         if bt:
             alpha_metrics.append(bt.metrics.model_dump())
@@ -477,16 +560,44 @@ def api_rl_train(alpha_ids: list[str] = [], episodes: int = 100):
     return result
 
 
+# ── ML Training ────────────────────────────────────────────────────
+
+@app.post("/api/ml/train")
+def api_ml_train(_auth=require_auth):
+    """Train the ML alpha quality predictor using stored alphas and backtests."""
+    training_data = []
+    with _store_lock:
+        for alpha_id, alpha in _alpha_store.items():
+            bt = _backtest_store.get(alpha_id)
+            sc = _score_store.get(alpha_id)
+            if bt and hasattr(bt, "metrics"):
+                metrics = bt.metrics.model_dump()
+                features = ml_predictor._extract_features(alpha, metrics)
+                training_data.append({
+                    "features": features,
+                    "ic_ir": metrics.get("ic_ir", 0),
+                    "sharpe": metrics.get("sharpe", 0),
+                    "lifespan_days": int(alpha.fitness or 0) if alpha.fitness else 180,
+                    "success_probability": sc.score.overall / 100 if sc else 0.5,
+                })
+
+    if not training_data:
+        raise HTTPException(status_code=400, detail="No training data available. Run backtests first.")
+
+    ml_predictor.train(training_data)
+    return {"status": "trained", "samples": len(training_data)}
+
+
 # ── Version Control ────────────────────────────────────────────────
 
-@app.post("/api/alpha/{alpha_id}/version/commit")
+@app.post("/api/alpha/{alpha_id}/version/commit", _auth=require_auth)
 def api_version_commit(alpha_id: str, req: VersionCommitRequest):
     """Commit a new version of an alpha expression."""
-    alpha = _alpha_store.get(alpha_id)
-    if not alpha:
-        raise HTTPException(status_code=404, detail=f"Alpha {alpha_id} not found")
-
-    old_bt = _backtest_store.get(alpha_id)
+    with _store_lock:
+        alpha = _alpha_store.get(alpha_id)
+        if not alpha:
+            raise HTTPException(status_code=404, detail=f"Alpha {alpha_id} not found")
+        old_bt = _backtest_store.get(alpha_id)
     old_metrics = old_bt.metrics.model_dump() if old_bt else None
 
     version = vc.commit(
@@ -510,13 +621,14 @@ def api_version_commit(alpha_id: str, req: VersionCommitRequest):
         generation_trace=alpha.generation_trace + [{"version": version.version, "action": req.reason}],
     )
     new_alpha.dna = alpha.dna
-    _alpha_store[alpha_id] = new_alpha
+    with _store_lock:
+        _alpha_store[alpha_id] = new_alpha
 
     log = vc.get_log(alpha_id)
     return {"log": [v.model_dump() for v in log.versions] if log else []}
 
 
-@app.get("/api/alpha/{alpha_id}/versions")
+@app.get("/api/alpha/{alpha_id}/versions", _auth=require_auth)
 def api_get_versions(alpha_id: str):
     """Get version history for an alpha."""
     log = vc.get_log(alpha_id)
@@ -525,7 +637,7 @@ def api_get_versions(alpha_id: str):
     return {"alpha_id": alpha_id, "versions": [v.model_dump() for v in log.versions]}
 
 
-@app.post("/api/alpha/{alpha_id}/version/rollback")
+@app.post("/api/alpha/{alpha_id}/version/rollback", _auth=require_auth)
 def api_version_rollback(alpha_id: str, req: VersionRollbackRequest):
     """Rollback an alpha to a previous version."""
     version = vc.rollback(alpha_id, req.target_version)
@@ -541,7 +653,7 @@ def api_version_rollback(alpha_id: str, req: VersionRollbackRequest):
 
 # ── Listing & Stats ────────────────────────────────────────────────
 
-@app.get("/api/alphas")
+@app.get("/api/alphas", _auth=require_auth)
 def list_alphas(
     region: Optional[str] = None,
     stage: Optional[str] = None,
@@ -550,7 +662,8 @@ def list_alphas(
     offset: int = 0,
 ):
     """List stored alphas with optional filtering."""
-    alphas = list(_alpha_store.values())
+    with _store_lock:
+        alphas = list(_alpha_store.values())
     if region:
         alphas = [a for a in alphas if a.region.value == region]
     if stage:
@@ -563,35 +676,37 @@ def list_alphas(
     }
 
 
-@app.get("/api/alphas/{alpha_id}")
+@app.get("/api/alphas/{alpha_id}", _auth=require_auth)
 def get_alpha(alpha_id: str):
     """Get a specific alpha with all metadata."""
-    alpha = _alpha_store.get(alpha_id)
-    if not alpha:
-        raise HTTPException(status_code=404, detail=f"Alpha {alpha_id} not found")
+    with _store_lock:
+        alpha = _alpha_store.get(alpha_id)
+        if not alpha:
+            raise HTTPException(status_code=404, detail=f"Alpha {alpha_id} not found")
+        bt = _backtest_store.get(alpha_id)
+        score = _score_store.get(alpha_id)
+        critique = _critique_store.get(alpha_id)
+        pred = _prediction_store.get(alpha_id)
 
     result = alpha.model_dump()
-    bt = _backtest_store.get(alpha_id)
     if bt:
         result["backtest"] = bt.model_dump()
-    score = _score_store.get(alpha_id)
     if score:
         result["score"] = score.model_dump()
-    critique = _critique_store.get(alpha_id)
     if critique:
         result["critique"] = critique.model_dump()
-    pred = _prediction_store.get(alpha_id)
     if pred:
         result["prediction"] = pred.model_dump()
 
     return result
 
 
-@app.get("/api/stats/dashboard")
+@app.get("/api/stats/dashboard", _auth=require_auth)
 def stats_dashboard():
     """Overview statistics."""
-    alphas = list(_alpha_store.values())
-    backtests = list(_backtest_store.values())
+    with _store_lock:
+        alphas = list(_alpha_store.values())
+        backtests = list(_backtest_store.values())
 
     stages = {}
     for a in alphas:
@@ -611,14 +726,14 @@ def stats_dashboard():
 
 # ── Knowledge Search ───────────────────────────────────────────────
 
-@app.get("/api/knowledge/search")
+@app.get("/api/knowledge/search", _auth=require_auth)
 def api_search_knowledge(query: str, limit: int = 10):
     """Search knowledge base."""
     docs = kb.search(query, limit=limit)
     return {"query": query, "results": [d.model_dump() for d in docs]}
 
 
-@app.get("/api/knowledge/patterns")
+@app.get("/api/knowledge/patterns", _auth=require_auth)
 def api_get_patterns(regime: Optional[str] = None):
     """Get learned patterns from alpha memory."""
     patterns = kb.get_learned_patterns(regime)
@@ -628,7 +743,7 @@ def api_get_patterns(regime: Optional[str] = None):
 
 # ── Version Listing ────────────────────────────────────────────────
 
-@app.get("/api/versions/list")
+@app.get("/api/versions/list", _auth=require_auth)
 def api_list_versions():
     """List all alpha version histories."""
     return {"versions": vc.list_all()}

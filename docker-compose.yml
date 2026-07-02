@@ -7,8 +7,8 @@ services:
       - POSTGRES_HOST=postgres
       - POSTGRES_PORT=5432
       - POSTGRES_DB=alpha_agent
-      - POSTGRES_USER=alpha
-      - POSTGRES_PASSWORD=alpha_pwd
+      - POSTGRES_USER=${POSTGRES_USER:-alpha}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
       - REDIS_URL=redis://redis:6379/0
       - IMA_CLIENT_ID=${IMA_CLIENT_ID:-}
       - IMA_API_KEY=${IMA_API_KEY:-}
@@ -29,7 +29,7 @@ services:
     environment:
       POSTGRES_DB: alpha_agent
       POSTGRES_USER: alpha
-      POSTGRES_PASSWORD: alpha_pwd
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     ports:
       - "5432:5432"
     volumes:

@@ -19,12 +19,12 @@ class Settings(BaseSettings):
     debug: bool = False
     api_workers: int = 4
 
-    # ── Database ─────────────────────────────────────────────────
+    # ── Database ──────────────────────────────────────────────────
     postgres_host: str = "localhost"
     postgres_port: int = 5432
     postgres_db: str = "alpha_agent"
     postgres_user: str = "alpha"
-    postgres_password: str = "alpha_pwd"
+    postgres_password: str = ""  # Must be set via environment variable
 
     @property
     def postgres_url(self) -> str:
@@ -102,8 +102,9 @@ class Settings(BaseSettings):
     score_turnover_weight: float = 0.15
     score_robustness_weight: float = 0.15
 
-    # ── Security ─────────────────────────────────────────────────
-    secret_key: str = "change-me-in-production"
+    # ── Security ──────────────────────────────────────────────────
+    api_key: str = "dev-key-change-in-production"  # API key for authentication
+    secret_key: str = ""  # Must be set via environment variable (e.g., pyJWT signing key)
     cors_origins: list[str] = ["http://localhost:3000"]
 
     # ── API Server ────────────────────────────────────────────────

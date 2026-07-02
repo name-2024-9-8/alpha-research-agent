@@ -73,7 +73,7 @@ const KnowledgeSearch: React.FC = () => {
         <Card title={`搜索结果 (${results.length} 条)`} bordered={false}>
           {results.length === 0 ? (
             <p style={{ color: "#94a3b8", textAlign: "center", padding: 40 }}>
-              输入关键词开始搜索 IMA 知识库
+              输入关键词开始搜索知识库
             </p>
           ) : (
             <List

@@ -40,6 +40,78 @@ class AlphaPredictor:
         self.model_path = model_path
         self._model = None
         self._trained = False
+        self._load_model()
+
+    def _load_model(self) -> None:
+        """Attempt to load a trained model from disk."""
+        import pickle
+        from pathlib import Path
+        model_file = Path(self.model_path)
+        if model_file.exists():
+            try:
+                with open(model_file, "rb") as f:
+                    self._model = pickle.load(f)
+                self._trained = True
+                logger.info("Loaded ML model from %s", self.model_path)
+            except Exception as e:
+                logger.warning("Failed to load model from %s: %s. Using heuristic fallback.", self.model_path, e)
+                self._model = None
+                self._trained = False
+        else:
+            logger.debug("No trained model found at %s, using heuristic fallback.", self.model_path)
+
+    def train(self, training_data: list[dict]) -> None:
+        """
+        Train the ML model on historical alpha data.
+
+        Args:
+            training_data: List of dicts with keys:
+                features (dict), ic_ir (float), sharpe (float),
+                lifespan_days (int), success_probability (float)
+        """
+        if not training_data:
+            logger.warning("No training data provided")
+            return
+
+        feature_names = [
+            "ic_ir", "sharpe", "turnover", "drawdown", "win_rate", "fitness",
+            "operator_count", "nesting_depth", "has_rank", "has_ts_delta",
+            "has_ts_std", "has_decay", "has_volume", "days_since_creation", "version",
+        ]
+
+        X = []
+        y = []
+        for item in training_data:
+            feats = item.get("features", {})
+            row = [feats.get(fn, 0.0) for fn in feature_names]
+            target = [
+                item.get("ic_ir", 0.0),
+                item.get("sharpe", 0.0),
+                min(item.get("lifespan_days", 180), 730),
+                item.get("success_probability", 0.5),
+            ]
+            X.append(row)
+            y.append(target)
+
+        try:
+            from sklearn.ensemble import GradientBoostingRegressor
+            self._model = GradientBoostingRegressor(
+                n_estimators=100, max_depth=4, learning_rate=0.1,
+                random_state=42, validation_fraction=0.1,
+            )
+            self._model.fit(X, y)
+            self._trained = True
+
+            # Persist model
+            from pathlib import Path
+            Path(self.model_path).parent.mkdir(parents=True, exist_ok=True)
+            with open(self.model_path, "wb") as f:
+                pickle.dump(self._model, f)
+            logger.info("Trained and saved ML model to %s", self.model_path)
+        except Exception as e:
+            logger.error("Model training failed: %s. Using heuristic fallback.", e)
+            self._model = None
+            self._trained = False
 
     def predict(self, alpha: AlphaExpression, backtest_metrics: dict) -> MLPrediction:
         """Predict future quality of an alpha."""

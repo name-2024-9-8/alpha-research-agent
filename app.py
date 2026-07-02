@@ -492,16 +492,8 @@ class MainWindow:
                 log_print(f"  修改后: {result['modified_expression']}")
 
     def _on_evolve(self, generations: int):
-        # 获取所有行的表达式
-        self.tree.configure(state="normal")
-        text = self.tree.get("1.0", "end")
-        self.tree.configure(state="disabled")
-        lines = [l.strip() for l in text.strip().split("\n")[1:] if l.strip()]  # skip header
-        expressions = []
-        for line in lines:
-            parts = line.split("\t")
-            if len(parts) >= 3:
-                expressions.append(parts[2])
+        # Get expressions directly from alpha_store instead of parsing UI text
+        expressions = [a.get("expression", "") for a in self.alpha_store.values() if a.get("expression")]
         if not expressions:
             log_print("没有可进化的 Alpha。")
             return

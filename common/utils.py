@@ -2,37 +2,28 @@
 
 from __future__ import annotations
 
-import logging
 import re
 import time
 from functools import wraps
 from typing import Callable
 
+from loguru import logger
 
-def setup_logger(name: str, level: str = "INFO") -> logging.Logger:
-    logger = logging.getLogger(name)
-    logger.setLevel(getattr(logging, level.upper()))
-    if not logger.handlers:
-        handler = logging.StreamHandler()
-        formatter = logging.Formatter(
-            "[%(asctime)s] %(levelname)s %(name)s: %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-        handler.setFormatter(formatter)
-        logger.addHandler(handler)
-    return logger
+
+def setup_logger(name: str, level: str = "INFO") -> logger:
+    """Setup a loguru logger (no-op wrapper for compatibility)."""
+    return logger  # loguru uses a singleton; no per-name setup needed
 
 
 def timed(func: Callable) -> Callable:
     """Decorator that logs function execution time."""
-    logger = logging.getLogger(__name__)
 
     @wraps(func)
     def wrapper(*args, **kwargs):
         start = time.perf_counter()
         result = func(*args, **kwargs)
         elapsed = time.perf_counter() - start
-        logger.debug("%s took %.3fs", func.__name__, elapsed)
+        logger.debug("{} took {:.3f}s", func.__name__, elapsed)
         return result
 
     return wrapper

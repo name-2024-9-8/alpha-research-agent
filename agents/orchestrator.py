@@ -211,6 +211,47 @@ class AgentOrchestrator:
         results["stages"] = [s.model_dump() for s in stages]
         return results
 
+    def run_full_pipeline_sync(
+        self,
+        hypothesis: str = "",
+        region: str = "USA",
+        universe: str = "USA_3000",
+        max_count: int = 20,
+        min_ic_ir: float = 0.03,
+        do_critic: bool = True,
+        do_evolve: bool = False,
+        do_predict: bool = True,
+        data_source: str = "synthetic",
+        symbols: Optional[list[str]] = None,
+        file_path: Optional[str] = None,
+        backtest_mode: str = "local",
+        wqb_universe: str = "USA_3000",
+        wqb_delay: int = 1,
+        wqb_neutralization: str = "industry_group_market",
+    ) -> dict[str, Any]:
+        """Sync version of run_full_pipeline for use in a thread pool executor.
+        Calls the async version via asyncio.run() to avoid blocking the event loop.
+        """
+        return asyncio.run(
+            self.run_full_pipeline(
+                hypothesis=hypothesis,
+                region=region,
+                universe=universe,
+                max_count=max_count,
+                min_ic_ir=min_ic_ir,
+                do_critic=do_critic,
+                do_evolve=do_evolve,
+                do_predict=do_predict,
+                data_source=data_source,
+                symbols=symbols,
+                file_path=file_path,
+                backtest_mode=backtest_mode,
+                wqb_universe=wqb_universe,
+                wqb_delay=wqb_delay,
+                wqb_neutralization=wqb_neutralization,
+            )
+        )
+
     # ── Agent Method Stubs (delegated to real agents) ────────────
 
     async def _analyze_market(self, region: str, **kwargs) -> MarketState:

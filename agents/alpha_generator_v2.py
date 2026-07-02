@@ -11,8 +11,6 @@ import random
 from datetime import datetime, timezone
 from typing import Optional
 
-from loguru import logger
-
 from agents.research_scientist import ResearchScientistAgent
 from common.config import settings
 from common.models import (

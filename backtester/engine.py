@@ -10,6 +10,7 @@ import hashlib
 import logging
 import os
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -43,6 +44,7 @@ class BacktestEngine:
     # Shared synthetic data cache (same seed → same data)
     _data_cache: Optional[pl.DataFrame] = None
     _data_cache_key: Optional[str] = None  # track (source, symbols, file_path) to invalidate cache
+    _cache_lock = threading.Lock()
 
     def __init__(self, commission: float = 0.001, slippage: float = 0.001):
         self.commission = commission
@@ -109,29 +111,46 @@ class BacktestEngine:
         """Load market data. Supports synthetic, CSV, Parquet, AKShare, Tushare."""
         # Synthetic is handled directly; real data sources use caching
         if request.data_source == "synthetic":
-            if BacktestEngine._data_cache is None:
-                try:
-                    from data_engine.engine import SyntheticDataSource
-                    BacktestEngine._data_cache = SyntheticDataSource.generate(n_symbols=200, n_days=500, seed=42)
-                except ImportError:
-                    BacktestEngine._data_cache = self._generate_synthetic(request)
-            return BacktestEngine._data_cache
+            with BacktestEngine._cache_lock:
+                if BacktestEngine._data_cache is not None:
+                    return BacktestEngine._data_cache
+            try:
+                from data_engine.engine import SyntheticDataSource
+                df = SyntheticDataSource.generate(n_symbols=200, n_days=500, seed=42)
+            except ImportError:
+                df = self._generate_synthetic(request)
+            with BacktestEngine._cache_lock:
+                # Double-check: another thread may have populated the cache while we waited for the lock
+                if BacktestEngine._data_cache is not None:
+                    return BacktestEngine._data_cache
+                BacktestEngine._data_cache = df
+            return df
 
         # Cache key includes source type and symbols/file to invalidate cache
         cache_key = f"{request.data_source}:{hashlib.md5(str((request.symbols, request.file_path)).encode()).hexdigest()[:8]}"
 
-        if BacktestEngine._data_cache_key != cache_key:
-            BacktestEngine._data_cache = None
-            BacktestEngine._data_cache_key = None
+        with BacktestEngine._cache_lock:
+            if BacktestEngine._data_cache_key != cache_key:
+                BacktestEngine._data_cache = None
+                BacktestEngine._data_cache_key = cache_key  # mark as "stale" so caller knows to refetch
 
-        if BacktestEngine._data_cache is None:
-            try:
-                BacktestEngine._data_cache = self._fetch_real_data(request)
-            except Exception as e:
-                logger.warning("Real data fetch failed (%s): %s. Falling back to synthetic.", request.data_source, e)
-                BacktestEngine._data_cache = self._generate_synthetic(request)
-
-        return BacktestEngine._data_cache
+        with BacktestEngine._cache_lock:
+            if BacktestEngine._data_cache is None:
+                try:
+                    BacktestEngine._data_cache = self._fetch_real_data(request)
+                except Exception as e:
+                    logger.warning("Real data fetch failed (%s): %s. Falling back to synthetic.", request.data_source, e)
+                    BacktestEngine._data_cache = self._generate_synthetic(request)
+                BacktestEngine._data_cache_key = cache_key
+            elif BacktestEngine._data_cache_key != cache_key:
+                # Cache key changed — another thread populated with stale data, reload
+                try:
+                    BacktestEngine._data_cache = self._fetch_real_data(request)
+                except Exception as e:
+                    logger.warning("Real data fetch failed (%s): %s. Falling back to synthetic.", request.data_source, e)
+                    BacktestEngine._data_cache = self._generate_synthetic(request)
+                BacktestEngine._data_cache_key = cache_key
+            return BacktestEngine._data_cache
 
     def _fetch_real_data(self, request: BacktestRequest) -> pl.DataFrame:
         """Fetch real market data based on data_source setting."""
@@ -366,7 +385,10 @@ class BacktestEngine:
         elif name == "turnover":
             return pl.col("turnover").cast(pl.Float64)
         elif name == "returns":
-            return (pl.col("close").pct_change(1)).cast(pl.Float64)
+            # Use shift(1) instead of pct_change to avoid cross-symbol contamination
+            # when data is grouped by symbol. pct_change internally uses diff() which
+            # does NOT respect .over() grouping in older Polars versions.
+            return ((pl.col("close") / pl.col("close").shift(1)) - 1).cast(pl.Float64)
         # Extended features: return bare Expr, grouping handled by caller
         elif name == "rsi":
             return self._expr_rsi("close", 14)
@@ -381,7 +403,7 @@ class BacktestEngine:
             std = pl.col("close").rolling_std(20)
             return (ma - 2.0 * std).cast(pl.Float64)
         elif name == "realized_vol":
-            ret = pl.col("close").pct_change(1).cast(pl.Float64)
+            ret = ((pl.col("close") / pl.col("close").shift(1)) - 1).cast(pl.Float64)
             return ret.rolling_std(20)
         elif name == "volume_ratio":
             vol = pl.col("volume").cast(pl.Float64)
@@ -423,33 +445,35 @@ class BacktestEngine:
         """Apply a time-series operator as a Polars Expr, grouped by symbol.
         Wraps the entire expression in .over("symbol") to ensure correct
         per-symbol time-series computation."""
-        wrapped = val.over("symbol")
+        # val is already a bare column/expr reference; wrap in .over("symbol") first
+        # so that all rolling/grouped operations stay within each symbol.
+        grouped = val.over("symbol")
         if operator == "ts_mean":
-            return wrapped.rolling_mean(window_size=window)
+            return grouped.rolling_mean(window_size=window)
         elif operator == "ts_std_dev":
-            return wrapped.rolling_std(window_size=window)
+            return grouped.rolling_std(window_size=window)
         elif operator == "ts_zscore":
-            mean = wrapped.rolling_mean(window)
-            std = wrapped.rolling_std(window) + 1e-10
-            return (wrapped - mean) / std
+            mean = grouped.rolling_mean(window)
+            std = grouped.rolling_std(window) + 1e-10
+            return (grouped - mean) / std
         elif operator == "ts_rank":
-            return wrapped.rolling_rank(window_size=window)
+            return grouped.rolling_rank(window_size=window)
         elif operator == "ts_delta":
-            return wrapped.diff(window)
+            return grouped.diff(window)
         elif operator == "ts_sum":
-            return wrapped.rolling_sum(window_size=window)
+            return grouped.rolling_sum(window_size=window)
         elif operator == "ts_min":
-            return wrapped.rolling_min(window_size=window)
+            return grouped.rolling_min(window_size=window)
         elif operator == "ts_max":
-            return wrapped.rolling_max(window_size=window)
+            return grouped.rolling_max(window_size=window)
         elif operator == "ts_decay_linear":
-            return wrapped.rolling_mean(window_size=window)
+            return grouped.rolling_mean(window_size=window)
         elif operator == "ts_ir":
-            mean_r = wrapped.rolling_mean(window)
-            std_r = wrapped.rolling_std(window) + 1e-10
+            mean_r = grouped.rolling_mean(window)
+            std_r = grouped.rolling_std(window) + 1e-10
             return mean_r / std_r
         elif operator == "ts_skewness":
-            return wrapped.rolling_skew(window_size=window)
+            return grouped.rolling_skew(window_size=window)
         else:
             raise ValueError(f"Unknown TS operator: {operator}")
 
@@ -645,8 +669,18 @@ class BacktestEngine:
         # Fitness (WorldQuant style)
         fitness = abs(ic_ir) * np.sqrt(252) * (1 - turnover)
 
-        # Win rate
+        # Win rate & longest consecutive losing streak
         win_rate = float(np.mean(ls_returns > 0))
+
+        # Longest consecutive losing streak (proper calculation)
+        max_consec = 0
+        cur_consec = 0
+        for r in ls_returns:
+            if r < 0:
+                cur_consec += 1
+                max_consec = max(max_consec, cur_consec)
+            else:
+                cur_consec = 0
 
         # Annualized return & Sortino
         ann_return = mean_ls * 252
@@ -669,7 +703,7 @@ class BacktestEngine:
             drawdown=round(max_dd, 6),
             returns=round(ann_return, 6),
             volatility=round(ann_vol, 6),
-            max_consecutive_losses=int(np.sum(ls_returns < 0) / max(len(ls_returns), 1) * 252),
+            max_consecutive_losses=max_consec,
             win_rate=round(win_rate, 6),
             annualized_return=round(ann_return, 6),
             sortino_ratio=round(sortino, 6),
